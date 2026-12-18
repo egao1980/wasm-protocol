@@ -50,6 +50,7 @@
                (:file "printer")
                (:file "errors")
                (:file "input")
+               (:file "redefine")
                (:file "wast")
                (:file "binary")
                (:file "binary-names")
