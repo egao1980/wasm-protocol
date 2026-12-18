@@ -1,0 +1,1129 @@
+(in-package #:wasm-protocol)
+
+;;; Parser: token tree -> model. Each top-level field is parsed on its own,
+;;; returning its nodes; references are collected as data and resolved after
+;;; the field loop over index spaces built from the fields themselves.
+
+(defvar *pending* '()
+  "Comments waiting for the next item of the innermost container, newest first.")
+(defvar *refs* '() "Deferred references of the current field, newest first.")
+(defvar *type-uses* '() "Type uses with a (type x) of the current field.")
+(defvar *labels* '() "Label names of the enclosing blocks, innermost first.")
+(defvar *func* nil "The function whose body is being read, for local references.")
+(defvar *def-pos* nil "Definition node -> its id token, for duplicate-id errors.")
+(defvar *wast* nil "True while reading .wast actions and results.")
+
+(defstruct ref idx space name where func target)
+(defstruct tu-entry use written where)
+(defstruct mctx (defined nil) (start nil))
+
+;;; Comments
+
+(defun tok->comment (tok)
+  (make-comment (if (eq (tok-kind tok) :lc) :line :block) (tok-text tok)))
+
+(defun drain ()
+  (prog1 (nreverse *pending*) (setf *pending* '())))
+
+;;; Cursor over the items of a group
+
+(defstruct (cur (:constructor make-cur (items end)))
+  items end)
+
+(defun group-cursor (group)
+  (make-cur (grp-items group) (or (grp-close group) group)))
+
+(defun cpeek (c)
+  "The next non-comment item of C; comments on the way become pending."
+  (loop for item = (car (cur-items c))
+        while (and item (comment-tok-p item))
+        do (push (tok->comment item) *pending*)
+           (pop (cur-items c)))
+  (car (cur-items c)))
+
+(defun cnext (c)
+  (prog1 (cpeek c) (pop (cur-items c))))
+
+(defun cwhere (c)
+  (or (cpeek c) (cur-end c)))
+
+(defun item-text (item)
+  (cond ((tok-p item) (tok-text item))
+        ((grp-p item) "(")
+        (t "end of input")))
+
+(defun kw-p (item &optional text)
+  (and (tok-p item) (eq (tok-kind item) :kw)
+       (or (null text) (string= (tok-text item) text))))
+
+(defun id-tok-p (item)
+  (and (tok-p item) (eq (tok-kind item) :id)))
+
+(defun idx-tok-p (item)
+  (and (tok-p item) (member (tok-kind item) '(:num :id)) t))
+
+(defun group-head (group)
+  (find-if-not #'comment-tok-p (grp-items group)))
+
+(defun head-p (item text)
+  (and (grp-p item) (kw-p (group-head item) text)))
+
+(defun custom-head-p (item)
+  (and (grp-p item)
+       (let ((head (group-head item)))
+         (and (tok-p head) (eq (tok-kind head) :reserved)
+              (string= (tok-text head) "@custom")))))
+
+(defun field-group-p (item)
+  (and (grp-p item)
+       (or (custom-head-p item)
+           (let ((head (group-head item)))
+             (and (kw-p head)
+                  (member (tok-text head) *field-keywords* :test #'string=)
+                  t)))))
+
+(defun unexpected (where)
+  (syntax-error-at where "unexpected token ~A" (item-text (if (cur-p where) (cpeek where) where))))
+
+(defun expect-end (c)
+  (let ((item (cpeek c)))
+    (when item (unexpected item))))
+
+(defun opt-id (c)
+  (when (id-tok-p (cpeek c)) (cnext c)))
+
+(defun opt-id-raw (c)
+  "An id token right at the front of C (no comment skipped), or NIL."
+  (when (id-tok-p (car (cur-items c))) (pop (cur-items c))))
+
+(defun id-name (tok)
+  (and tok (tok-text tok)))
+
+(defun enter (group)
+  "A cursor over GROUP's items after its head."
+  (let ((c (group-cursor group)))
+    (cnext c)
+    c))
+
+(defun note-def (node id)
+  (when (and id *def-pos*)
+    (setf (gethash node *def-pos*) id))
+  node)
+
+;;; Strings and numbers
+
+(defun utf-8-octets (string)
+  (if (every (lambda (ch) (< (char-code ch) 128)) string)
+      (map '(vector (unsigned-byte 8)) #'char-code string)
+      (coerce (encoding-protocol:encode string :encoding :utf-8)
+              '(vector (unsigned-byte 8)))))
+
+(defun octets-string (octets where)
+  "OCTETS decoded as strict UTF-8; malformed input is a WAT-SYNTAX-ERROR at WHERE."
+  (if (every (lambda (b) (< b 128)) octets)
+      (map 'string #'code-char octets)
+      (handler-case (encoding-protocol:decode-utf-8-strict octets)
+        (encoding-protocol:encoding-decode-error ()
+          (syntax-error-at where "malformed UTF-8 encoding")))))
+
+(defun string-bytes (tok)
+  "The octets of string token TOK, escapes decoded."
+  (let* ((text (tok-text tok))
+         (n (length text))
+         (out (make-array n :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
+         (i 0))
+    (flet ((bad (what) (syntax-error-at tok "malformed string: ~A" what))
+           (add-octets (octets) (loop for b across octets do (vector-push-extend b out))))
+      (loop while (< i n)
+            do (let ((c (char text i)))
+                 (cond
+                   ((char= c #\\)
+                    (when (>= (1+ i) n) (bad "escape at end"))
+                    (let ((d (char text (1+ i))))
+                      (case d
+                        (#\t (vector-push-extend 9 out) (incf i 2))
+                        (#\n (vector-push-extend 10 out) (incf i 2))
+                        (#\r (vector-push-extend 13 out) (incf i 2))
+                        (#\" (vector-push-extend 34 out) (incf i 2))
+                        (#\' (vector-push-extend 39 out) (incf i 2))
+                        (#\\ (vector-push-extend 92 out) (incf i 2))
+                        (#\u
+                         (unless (and (< (+ i 2) n) (char= (char text (+ i 2)) #\{))
+                           (bad "\\u needs {"))
+                         (multiple-value-bind (code end) (scan-digits text (+ i 3) 16)
+                           (unless (and code (< end n) (char= (char text end) #\}))
+                             (bad "bad \\u{...} escape"))
+                           (unless (or (< code #xD800) (<= #xE000 code #x10FFFF))
+                             (bad "\\u{...} is not a Unicode scalar value"))
+                           (if (< code 128)
+                               (vector-push-extend code out)
+                               (add-octets (utf-8-octets (encoding-protocol:code-point-string code))))
+                           (setf i (1+ end))))
+                        (t
+                         (let ((hi (digit-char-p d 16))
+                               (lo (and (< (+ i 2) n) (digit-char-p (char text (+ i 2)) 16))))
+                           (unless (and hi lo) (bad "unknown escape"))
+                           (vector-push-extend (+ (* 16 hi) lo) out)
+                           (incf i 3))))))
+                   ((< (char-code c) 128)
+                    (vector-push-extend (char-code c) out)
+                    (incf i))
+                   (t
+                    ;; a run of non-ASCII characters, encoded together so a UTF-16
+                    ;; surrogate pair (ABCL) stays one code point
+                    (let ((end (or (position-if (lambda (ch) (< (char-code ch) 128)) text :start i) n)))
+                      (add-octets (utf-8-octets (subseq text i end)))
+                      (setf i end)))))))
+    (coerce out '(simple-array (unsigned-byte 8) (*)))))
+
+(defun string-tok-p (item)
+  (and (tok-p item) (eq (tok-kind item) :str)))
+
+(defun expect-string (c)
+  (let ((item (cnext c)))
+    (unless (string-tok-p item)
+      (syntax-error-at (or item (cur-end c)) "expected a string, got ~A" (item-text item)))
+    (string-bytes item)))
+
+(defun expect-name (c)
+  (let ((item (cpeek c)))
+    (octets-string (expect-string c) item)))
+
+(defun concat-octets (list)
+  (let ((out (make-array (reduce #'+ list :key #'length) :element-type '(unsigned-byte 8)))
+        (i 0))
+    (dolist (v list out)
+      (replace out v :start1 i)
+      (incf i (length v)))))
+
+(defun parse-strings (c)
+  (concat-octets (loop while (string-tok-p (cpeek c)) collect (expect-string c))))
+
+(defun parse-u32 (c)
+  (let ((item (cnext c)))
+    (unless (and (tok-p item) (eq (tok-kind item) :num))
+      (syntax-error-at (or item (cur-end c)) "expected a number, got ~A" (item-text item)))
+    (or (parse-u32-text (tok-text item))
+        (syntax-error-at item "i32 constant out of range: ~A" (tok-text item)))))
+
+;;; Types
+
+(defun parse-val-type (c &optional (table *val-types*))
+  (let* ((item (cnext c))
+         (designator (and (kw-p item) (lookup-keyword (tok-text item) table))))
+    (unless designator
+      (syntax-error-at (or item (cur-end c)) "unexpected token ~A: expected a value type"
+                       (item-text item)))
+    (make-val-type designator)))
+
+(defparameter *ref-types* '(("funcref" . :funcref) ("externref" . :externref)))
+
+(defun ref-type-kw-p (item)
+  (and (kw-p item) (lookup-keyword (tok-text item) *ref-types*) t))
+
+(defun parse-params-results (c names)
+  (let ((params '()) (results '()))
+    (loop while (head-p (cpeek c) "param")
+          do (let* ((gc (enter (cnext c)))
+                    (id (opt-id gc)))
+               (if id
+                   (progn
+                     (unless names
+                       (syntax-error-at id "unexpected token $~A: named parameter" (tok-text id)))
+                     (push (cons (tok-text id) (parse-val-type gc)) params)
+                     (expect-end gc))
+                   (loop while (cpeek gc)
+                         do (push (cons nil (parse-val-type gc)) params)))))
+    (loop while (head-p (cpeek c) "result")
+          do (let ((gc (enter (cnext c))))
+               (loop while (cpeek gc) do (push (parse-val-type gc) results))))
+    (values (nreverse params) (nreverse results))))
+
+(defun parse-type-use (c &key names)
+  (let ((start (cwhere c))
+        (index nil))
+    (when (head-p (cpeek c) "type")
+      (let ((gc (enter (cnext c))))
+        (setf index (parse-idx gc :type))
+        (expect-end gc)))
+    (multiple-value-bind (params results) (parse-params-results c names)
+      (let ((use (make-instance 'type-use :index index :params params :results results)))
+        (when index
+          (push (make-tu-entry :use use :written (or params results) :where start)
+                *type-uses*))
+        use))))
+
+(defun parse-locals (c)
+  (let ((locals '()))
+    (loop while (head-p (cpeek c) "local")
+          do (let* ((gc (enter (cnext c)))
+                    (id (opt-id gc)))
+               (if id
+                   (progn (push (cons (tok-text id) (parse-val-type gc)) locals)
+                          (expect-end gc))
+                   (loop while (cpeek gc)
+                         do (push (cons nil (parse-val-type gc)) locals)))))
+    (nreverse locals)))
+
+(defun parse-limits (c)
+  (let* ((minimum (parse-u32 c))
+         (maximum (when (and (tok-p (cpeek c)) (eq (tok-kind (cpeek c)) :num))
+                    (parse-u32 c))))
+    (make-instance 'limits :minimum minimum :maximum maximum)))
+
+(defun parse-global-type (c)
+  (if (head-p (cpeek c) "mut")
+      (let* ((gc (enter (cnext c)))
+             (type (parse-val-type gc)))
+        (expect-end gc)
+        (values type t))
+      (values (parse-val-type c) nil)))
+
+;;; References
+
+(defun idx-from-tok (tok space)
+  (if (eq (tok-kind tok) :num)
+      (make-idx (or (parse-u32-text (tok-text tok))
+                    (syntax-error-at tok "malformed index ~A" (tok-text tok))))
+      (let ((idx (make-idx nil :name (tok-text tok))))
+        (push (make-ref :idx idx :space space :name (tok-text tok) :where tok :func *func*)
+              *refs*)
+        idx)))
+
+(defun parse-idx (c space)
+  (let ((item (cnext c)))
+    (unless (idx-tok-p item)
+      (syntax-error-at (or item (cur-end c)) "unexpected token ~A: expected an index"
+                       (item-text item)))
+    (idx-from-tok item space)))
+
+(defun opt-idx (c space)
+  (when (idx-tok-p (cpeek c)) (parse-idx c space)))
+
+(defun parse-label (c)
+  (let ((item (cnext c)))
+    (unless (idx-tok-p item)
+      (syntax-error-at (or item (cur-end c)) "unexpected token ~A: expected a label"
+                       (item-text item)))
+    (if (eq (tok-kind item) :num)
+        (idx-from-tok item :label)
+        (let* ((name (tok-text item))
+               (depth (position name *labels* :test #'equal)))
+          (if depth
+              (make-idx depth :name name)
+              (let ((idx (make-idx nil :name name)))
+                (push (make-ref :idx idx :space :label :name name :where item) *refs*)
+                idx))))))
+
+(defun target-idx (node name space)
+  "An idx to definition NODE in SPACE, resolved to its position later."
+  (let ((idx (make-idx nil :name name)))
+    (push (make-ref :idx idx :space space :name name :target node) *refs*)
+    idx))
+
+;;; Instructions
+
+(defun find-op-or-fail (tok)
+  (let ((info (find-op (tok-text tok))))
+    (when (or (null info)
+              (and (eq (op-info-imm info) :ref-extern) (not *wast*)))
+      (syntax-error-at tok "unknown operator ~A" (tok-text tok)))
+    info))
+
+(defun make-instr (info args &optional comments)
+  (make-instance 'instruction :op (op-info-keyword info) :args args :comments comments))
+
+(defun parse-instrs (c &optional stops)
+  "Instructions from C until it is empty or, at this level, a keyword in STOPS.
+Values: the instructions and the stop token (NIL when C ran out)."
+  (let ((out '()))
+    (loop
+      (let ((item (cpeek c)))
+        (cond ((null item) (return (values (nreverse out) nil)))
+              ((grp-p item)
+               (cnext c)
+               (dolist (insn (parse-folded item)) (push insn out)))
+              ((and stops (kw-p item) (member (tok-text item) stops :test #'string=))
+               (cnext c)
+               (return (values (nreverse out) item)))
+              ((kw-p item)
+               (cnext c)
+               (push (parse-flat item c) out))
+              (t (unexpected item)))))))
+
+(defun check-end-label (c label)
+  (let ((id (opt-id-raw c)))
+    (when (and id (not (equal (tok-text id) label)))
+      (syntax-error-at id "mismatching label $~A" (tok-text id)))))
+
+(defun parse-flat (tok c)
+  (let ((leading (drain))
+        (info (find-op-or-fail tok)))
+    (case (op-info-imm info)
+      ((:block :loop)
+       (let (label bt body trailing)
+         (let ((*pending* '()))
+           (setf label (id-name (opt-id c))
+                 bt (parse-type-use c))
+           (multiple-value-bind (instrs stop)
+               (let ((*labels* (cons label *labels*))) (parse-instrs c '("end")))
+             (unless stop (syntax-error-at (cur-end c) "missing end"))
+             (setf body instrs trailing (drain))))
+         (check-end-label c label)
+         (make-instance 'instruction :op (op-info-keyword info) :label label :block-type bt
+                                     :body body :comments leading :trailing-comments trailing)))
+      (:if
+       (let (label bt then then-trailing else else-trailing stop)
+         (let ((*pending* '()))
+           (setf label (id-name (opt-id c))
+                 bt (parse-type-use c))
+           (multiple-value-setq (then stop)
+             (let ((*labels* (cons label *labels*))) (parse-instrs c '("else" "end"))))
+           (setf then-trailing (drain)))
+         (unless stop (syntax-error-at (cur-end c) "missing end"))
+         (when (string= (tok-text stop) "else")
+           (check-end-label c label)
+           (let ((*pending* '()))
+             (multiple-value-setq (else stop)
+               (let ((*labels* (cons label *labels*))) (parse-instrs c '("end"))))
+             (setf else-trailing (drain)))
+           (unless stop (syntax-error-at (cur-end c) "missing end")))
+         (check-end-label c label)
+         (make-instance 'instruction :op :if :label label :block-type bt :body then
+                                     :else else :comments leading
+                                     :trailing-comments then-trailing
+                                     :else-trailing-comments else-trailing)))
+      (t (make-instr info (parse-immediates info c) leading)))))
+
+(defun parse-folded (group)
+  "The instructions of folded GROUP, unfolded: operands first, then the op."
+  (let ((leading (drain))
+        (c (group-cursor group))
+        (*pending* '()))
+    (let ((head (cnext c)))
+      (unless (kw-p head)
+        (syntax-error-at (or head group) "unexpected token ~A: expected an instruction"
+                         (item-text head)))
+      (let ((info (find-op-or-fail head)))
+        (case (op-info-imm info)
+          ((:block :loop)
+           (let* ((label (id-name (opt-id c)))
+                  (bt (parse-type-use c))
+                  (body (let ((*labels* (cons label *labels*))) (parse-instrs c))))
+             (list (make-instance 'instruction :op (op-info-keyword info) :label label
+                                               :block-type bt :body body :comments leading
+                                               :trailing-comments (drain)))))
+          (:if (parse-folded-if c leading))
+          (t
+           (let ((args (parse-immediates info c))
+                 (operands '()))
+             (loop for item = (cpeek c)
+                   while item
+                   do (unless (grp-p item) (unexpected item))
+                      (cnext c)
+                      (setf operands (revappend (parse-folded item) operands)))
+             (nreverse (cons (make-instr info args (append leading (drain))) operands)))))))))
+
+(defun parse-folded-if (c leading)
+  (let* ((label (id-name (opt-id c)))
+         (bt (parse-type-use c))
+         (operands '())
+         then then-trailing else else-trailing else-p)
+    (loop for item = (cpeek c)
+          while (and (grp-p item) (not (head-p item "then")))
+          do (cnext c)
+             (setf operands (revappend (parse-folded item) operands)))
+    (let ((item (cnext c)))
+      (unless (head-p item "then")
+        (syntax-error-at (or item (cur-end c)) "unexpected token ~A: expected (then ...)"
+                         (item-text item)))
+      (let ((*pending* *pending*)
+            (tc (group-cursor item)))
+        (cnext tc)
+        (setf then (let ((*labels* (cons label *labels*))) (parse-instrs tc))
+              then-trailing (drain))))
+    (setf *pending* '())
+    (when (head-p (cpeek c) "else")
+      (setf else-p t)
+      (let ((item (cnext c)))
+        (let ((*pending* *pending*)
+              (ec (group-cursor item)))
+          (cnext ec)
+          (setf else (let ((*labels* (cons label *labels*))) (parse-instrs ec))
+                else-trailing (drain))))
+      (setf *pending* '()))
+    (expect-end c)
+    (let ((rest (drain)))
+      (if else-p
+          (setf else-trailing (append else-trailing rest))
+          (setf then-trailing (append then-trailing rest))))
+    (nreverse (cons (make-instance 'instruction :op :if :label label :block-type bt
+                                                :body then :else else :comments leading
+                                                :trailing-comments then-trailing
+                                                :else-trailing-comments else-trailing)
+                    operands))))
+
+(defun parse-const-tok (c)
+  (let ((item (cnext c)))
+    (unless (and (tok-p item) (member (tok-kind item) '(:num :kw)))
+      (syntax-error-at (or item (cur-end c)) "unexpected token ~A: expected a constant"
+                       (item-text item)))
+    item))
+
+(defun parse-int-arg (c bits)
+  (let ((tok (parse-const-tok c)))
+    (or (and (eq (tok-kind tok) :num) (parse-int-const (tok-text tok) bits))
+        (syntax-error-at tok "i~D constant out of range or malformed: ~A" bits (tok-text tok)))))
+
+(defun parse-float-arg (c bits)
+  (let* ((tok (parse-const-tok c))
+         (text (tok-text tok)))
+    (cond ((and *wast* (string= text "nan:canonical")) :nan-canonical)
+          ((and *wast* (string= text "nan:arithmetic")) :nan-arithmetic)
+          (t (or (parse-float-const text bits)
+                 (syntax-error-at tok "f~D constant out of range or malformed: ~A" bits text))))))
+
+(defun prefixed-kw (c prefix)
+  "The text after PREFIX of the next keyword when it starts with PREFIX."
+  (let ((item (cpeek c)))
+    (when (and (kw-p item)
+               (> (length (tok-text item)) (length prefix))
+               (string= prefix (tok-text item) :end2 (length prefix)))
+      (cnext c)
+      (values (subseq (tok-text item) (length prefix)) item))))
+
+(defun parse-memarg (c info)
+  (let ((offset 0)
+        (align (op-info-align info)))
+    (multiple-value-bind (text tok) (prefixed-kw c "offset=")
+      (when text
+        (setf offset (or (parse-u32-text text)
+                         (syntax-error-at tok "malformed offset ~A" text)))))
+    (multiple-value-bind (text tok) (prefixed-kw c "align=")
+      (when text
+        (let ((a (parse-u32-text text)))
+          (unless (and a (plusp a) (zerop (logand a (1- a))))
+            (syntax-error-at tok "alignment must be a power of two: ~A" text))
+          (setf align a))))
+    (make-instance 'memarg :offset offset :align align :memory (make-idx 0))))
+
+(defun second-item (c)
+  "The non-comment item after the next one."
+  (cpeek c)
+  (find-if-not #'comment-tok-p (cdr (cur-items c))))
+
+(defun parse-immediates (info c)
+  (ecase (op-info-imm info)
+    (:none '())
+    (:i32 (list (parse-int-arg c 32)))
+    (:i64 (list (parse-int-arg c 64)))
+    (:f32 (list (parse-float-arg c 32)))
+    (:f64 (list (parse-float-arg c 64)))
+    (:local (list (parse-idx c :local)))
+    (:global (list (parse-idx c :global)))
+    (:func (list (parse-idx c :func)))
+    (:elem (list (parse-idx c :elem)))
+    (:data (list (parse-idx c :data)))
+    (:label (list (parse-label c)))
+    (:br-table
+     (let ((labels (loop while (idx-tok-p (cpeek c)) collect (parse-label c))))
+       (unless labels
+         (syntax-error-at (cwhere c) "unexpected token ~A: br_table needs a label"
+                          (item-text (cpeek c))))
+       labels))
+    (:call-indirect
+     (let ((table (or (opt-idx c :table) (make-idx 0))))
+       (list table (parse-type-use c))))
+    (:memarg (list (parse-memarg c info)))
+    (:select
+     (let ((types '()) (written nil))
+       (loop while (head-p (cpeek c) "result")
+             do (setf written t)
+                (let ((gc (enter (cnext c))))
+                  (loop while (cpeek gc) do (push (parse-val-type gc) types))))
+       (if written (list (nreverse types)) '())))
+    (:heap-type (list (let ((item (cnext c)))
+                        (or (and (kw-p item) (lookup-keyword (tok-text item) *heap-types*))
+                            (syntax-error-at (or item (cur-end c))
+                                             "unexpected token ~A: expected a heap type"
+                                             (item-text item))))))
+    (:table (list (or (opt-idx c :table) (make-idx 0))))
+    (:table-copy
+     (if (idx-tok-p (cpeek c))
+         (list (parse-idx c :table) (parse-idx c :table))
+         (list (make-idx 0) (make-idx 0))))
+    (:table-init
+     (if (and (idx-tok-p (cpeek c)) (idx-tok-p (second-item c)))
+         (list (parse-idx c :table) (parse-idx c :elem))
+         (list (make-idx 0) (parse-idx c :elem))))
+    (:memory (list (make-idx 0)))
+    (:memory-copy (list (make-idx 0) (make-idx 0)))
+    (:memory-init (list (make-idx 0) (parse-idx c :data)))
+    (:ref-extern (list (parse-u32 c)))))
+
+(defun make-ref-func (idx)
+  (make-instance 'instruction :op :ref.func :args (list idx)))
+
+;;; Fields
+
+(defun parse-inline-exports (c)
+  (loop while (head-p (cpeek c) "export")
+        collect (let* ((gc (enter (cnext c)))
+                       (name (expect-name gc)))
+                  (expect-end gc)
+                  name)))
+
+(defun parse-inline-import (c ctx)
+  (when (head-p (cpeek c) "import")
+    (let* ((group (cnext c))
+           (gc (enter group)))
+      (when (mctx-defined ctx)
+        (syntax-error-at group "import after a definition"))
+      (let* ((module (expect-name gc))
+             (name (expect-name gc)))
+        (expect-end gc)
+        (cons module name)))))
+
+(defun make-exports (names node id kind)
+  (mapcar (lambda (name)
+            (make-instance 'wasm-export :name name :kind kind
+                                        :index (target-idx node id kind)))
+          names))
+
+(defun make-import (import desc kind)
+  (make-instance 'wasm-import :module (car import) :name (cdr import) :desc desc :kind kind))
+
+(defun i32-zero-offset ()
+  (list (make-instance 'instruction :op :i32.const :args (list 0))))
+
+(defun parse-elem-exprs (c)
+  (loop for item = (cpeek c)
+        while item
+        collect (progn
+                  (unless (grp-p item) (unexpected item))
+                  (cnext c)
+                  (if (head-p item "item")
+                      (parse-instrs (enter item))
+                      (parse-folded item)))))
+
+(defun parse-func-idxs (c)
+  (loop while (idx-tok-p (cpeek c))
+        collect (list (make-ref-func (parse-idx c :func)))))
+
+(defun parse-type-field (c)
+  (let* ((id (opt-id c))
+         (group (cnext c)))
+    (unless (head-p group "func")
+      (syntax-error-at (or group (cur-end c)) "unexpected token ~A: expected (func ...)"
+                       (item-text group)))
+    (let ((gc (enter group)))
+      (multiple-value-bind (params results) (parse-params-results gc t)
+        (expect-end gc)
+        (list (note-def (make-instance 'type-def
+                                       :name (id-name id)
+                                       :sig (make-instance 'func-type :params params
+                                                                      :results results))
+                        id))))))
+
+(defun check-duplicate-locals (use locals where)
+  (let ((names (remove nil (append (mapcar #'car (type-use-params use))
+                                   (mapcar #'car locals)))))
+    (loop for (name . rest) on names
+          when (member name rest :test #'string=)
+            do (syntax-error-at where "duplicate local $~A" name))))
+
+(defun parse-func-field (c ctx group)
+  (let* ((id (opt-id c))
+         (name (id-name id))
+         (exports (parse-inline-exports c))
+         (import (parse-inline-import c ctx)))
+    (if import
+        (let ((desc (note-def (make-instance 'func :name name
+                                                   :type-use (parse-type-use c :names t))
+                              id)))
+          (cons (make-import import desc :func) (make-exports exports desc name :func)))
+        (let* ((func (make-instance 'func :name name))
+               (*func* func)
+               (use (parse-type-use c :names t))
+               (locals (parse-locals c))
+               (body (let ((*labels* '())) (parse-instrs c))))
+          (check-duplicate-locals use locals group)
+          (setf (slot-value func 'type-use) use
+                (slot-value func 'locals) locals
+                (slot-value func 'body) body)
+          (note-def func id)
+          (cons func (make-exports exports func name :func))))))
+
+(defun parse-table-field (c ctx)
+  (let* ((id (opt-id c))
+         (name (id-name id))
+         (exports (parse-inline-exports c))
+         (import (parse-inline-import c ctx)))
+    (cond
+      (import
+       (let* ((limits (parse-limits c))
+              (desc (note-def (make-instance 'table :name name :limits limits
+                                                    :ref-type (parse-val-type c *ref-types*))
+                              id)))
+         (cons (make-import import desc :table) (make-exports exports desc name :table))))
+      ((ref-type-kw-p (cpeek c))
+       (let* ((ref-type (parse-val-type c *ref-types*))
+              (group (cnext c)))
+         (unless (head-p group "elem")
+           (syntax-error-at (or group (cur-end c)) "unexpected token ~A: expected (elem ...)"
+                            (item-text group)))
+         (let* ((gc (enter group))
+                (items (if (idx-tok-p (cpeek gc)) (parse-func-idxs gc) (parse-elem-exprs gc)))
+                (n (length items))
+                (table (note-def (make-instance 'table :name name
+                                                       :limits (make-instance 'limits :minimum n
+                                                                                      :maximum n)
+                                                       :ref-type ref-type)
+                                 id)))
+           (expect-end gc)
+           (append (list table)
+                   (make-exports exports table name :table)
+                   (list (make-instance 'element-segment
+                                        :mode :active :table (target-idx table name :table)
+                                        :offset (i32-zero-offset)
+                                        :ref-type (make-val-type
+                                                   (if (eq (ref-type-heap-type ref-type) :func)
+                                                       :funcref :externref))
+                                        :items items))))))
+      (t
+       (let* ((limits (parse-limits c))
+              (table (note-def (make-instance 'table :name name :limits limits
+                                                     :ref-type (parse-val-type c *ref-types*))
+                               id)))
+         (cons table (make-exports exports table name :table)))))))
+
+(defun parse-memory-field (c ctx)
+  (let* ((id (opt-id c))
+         (name (id-name id))
+         (exports (parse-inline-exports c))
+         (import (parse-inline-import c ctx)))
+    (cond
+      (import
+       (let ((desc (note-def (make-instance 'memory :name name :limits (parse-limits c)) id)))
+         (cons (make-import import desc :memory) (make-exports exports desc name :memory))))
+      ((head-p (cpeek c) "data")
+       (let* ((gc (enter (cnext c)))
+              (bytes (parse-strings gc))
+              (pages (ceiling (length bytes) 65536))
+              (memory (note-def (make-instance 'memory :name name
+                                                       :limits (make-instance 'limits
+                                                                              :minimum pages
+                                                                              :maximum pages))
+                                id)))
+         (expect-end gc)
+         (append (list memory)
+                 (make-exports exports memory name :memory)
+                 (list (make-instance 'data-segment :mode :active
+                                                    :memory (target-idx memory name :memory)
+                                                    :offset (i32-zero-offset)
+                                                    :bytes bytes)))))
+      (t
+       (let ((memory (note-def (make-instance 'memory :name name :limits (parse-limits c)) id)))
+         (cons memory (make-exports exports memory name :memory)))))))
+
+(defun parse-global-field (c ctx)
+  (let* ((id (opt-id c))
+         (name (id-name id))
+         (exports (parse-inline-exports c))
+         (import (parse-inline-import c ctx)))
+    (multiple-value-bind (type mutable) (parse-global-type c)
+      (if import
+          (let ((desc (note-def (make-instance 'global :name name :val-type type
+                                                       :mutable mutable)
+                                id)))
+            (cons (make-import import desc :global) (make-exports exports desc name :global)))
+          (let ((global (note-def (make-instance 'global :name name :val-type type
+                                                         :mutable mutable
+                                                         :init (let ((*labels* '()))
+                                                                 (parse-instrs c)))
+                                  id)))
+            (cons global (make-exports exports global name :global)))))))
+
+(defun parse-import-field (c ctx group)
+  (when (mctx-defined ctx)
+    (syntax-error-at group "import after a definition"))
+  (let* ((module (expect-name c))
+         (name (expect-name c))
+         (desc-group (cnext c))
+         (head (and (grp-p desc-group) (group-head desc-group)))
+         (kind (and (kw-p head)
+                    (lookup-keyword (tok-text head) '(("func" . :func) ("table" . :table)
+                                                      ("memory" . :memory)
+                                                      ("global" . :global))))))
+    (unless kind
+      (syntax-error-at (or desc-group (cur-end c)) "unexpected token ~A: expected an import description"
+                       (item-text desc-group)))
+    (let* ((gc (enter desc-group))
+           (id (opt-id gc))
+           (desc (ecase kind
+                   (:func (make-instance 'func :name (id-name id)
+                                               :type-use (parse-type-use gc :names t)))
+                   (:table (let ((limits (parse-limits gc)))
+                             (make-instance 'table :name (id-name id) :limits limits
+                                                   :ref-type (parse-val-type gc *ref-types*))))
+                   (:memory (make-instance 'memory :name (id-name id) :limits (parse-limits gc)))
+                   (:global (multiple-value-bind (type mutable) (parse-global-type gc)
+                              (make-instance 'global :name (id-name id) :val-type type
+                                                     :mutable mutable))))))
+      (expect-end gc)
+      (note-def desc id)
+      (list (make-import (cons module name) desc kind)))))
+
+(defun parse-export-field (c)
+  (let* ((name (expect-name c))
+         (group (cnext c))
+         (head (and (grp-p group) (group-head group)))
+         (kind (and (kw-p head)
+                    (lookup-keyword (tok-text head) '(("func" . :func) ("table" . :table)
+                                                      ("memory" . :memory)
+                                                      ("global" . :global))))))
+    (unless kind
+      (syntax-error-at (or group (cur-end c)) "unexpected token ~A: expected an export description"
+                       (item-text group)))
+    (let* ((gc (enter group))
+           (index (parse-idx gc kind)))
+      (expect-end gc)
+      (list (make-instance 'wasm-export :name name :kind kind :index index)))))
+
+(defun parse-start-field (c ctx group)
+  (when (mctx-start ctx)
+    (syntax-error-at group "multiple start sections"))
+  (list (make-instance 'start :func (parse-idx c :func))))
+
+(defun parse-offset (c)
+  (let ((item (cnext c)))
+    (unless (grp-p item)
+      (syntax-error-at (or item (cur-end c)) "unexpected token ~A: expected an offset"
+                       (item-text item)))
+    (if (head-p item "offset")
+        (parse-instrs (enter item))
+        (parse-folded item))))
+
+(defun parse-elem-field (c)
+  (let* ((id (opt-id c))
+         (item (cpeek c))
+         (mode :passive)
+         (table nil)
+         (offset nil)
+         (explicit-table nil))
+    (cond ((kw-p item "declare")
+           (cnext c)
+           (setf mode :declarative))
+          ((head-p item "table")
+           (let ((gc (enter (cnext c))))
+             (setf table (parse-idx gc :table) explicit-table t)
+             (expect-end gc))
+           (setf mode :active offset (parse-offset c)))
+          ((and (grp-p item) (not (head-p item "item")))
+           (setf mode :active table (make-idx 0) offset (parse-offset c))))
+    (let ((next (cpeek c))
+          ref-type items)
+      (cond ((kw-p next "func")
+             (cnext c)
+             (setf ref-type (make-val-type :funcref) items (parse-func-idxs c)))
+            ((ref-type-kw-p next)
+             (setf ref-type (parse-val-type c *ref-types*) items (parse-elem-exprs c)))
+            ((and (eq mode :active) (not explicit-table))
+             (setf ref-type (make-val-type :funcref) items (parse-func-idxs c)))
+            (t (syntax-error-at (cwhere c) "unexpected token ~A: expected an element list"
+                                (item-text next))))
+      (list (note-def (make-instance 'element-segment :name (id-name id) :mode mode
+                                                      :table table :offset offset
+                                                      :ref-type ref-type :items items)
+                      id)))))
+
+(defun parse-data-field (c)
+  (let* ((id (opt-id c))
+         (item (cpeek c))
+         (mode :passive)
+         (memory nil)
+         (offset nil))
+    (cond ((head-p item "memory")
+           (let ((gc (enter (cnext c))))
+             (setf memory (parse-idx gc :memory))
+             (expect-end gc))
+           (setf mode :active offset (parse-offset c)))
+          ((grp-p item)
+           (setf mode :active memory (make-idx 0) offset (parse-offset c))))
+    (list (note-def (make-instance 'data-segment :name (id-name id) :mode mode
+                                                 :memory memory :offset offset
+                                                 :bytes (parse-strings c))
+                    id))))
+
+(defun parse-custom-field (c)
+  (let* ((name (expect-name c))
+         (placement
+           (let ((item (cpeek c)))
+             (when (or (head-p item "before") (head-p item "after"))
+               (cnext c)
+               (let* ((gc (group-cursor item))
+                      (where (cnext gc))
+                      (section-tok (cnext gc))
+                      (section (and (kw-p section-tok)
+                                    (lookup-keyword (tok-text section-tok) *section-names*))))
+                 (unless section
+                   (syntax-error-at (or section-tok item) "unknown section ~A"
+                                    (item-text section-tok)))
+                 (expect-end gc)
+                 (list (if (string= (tok-text where) "before") :before :after) section))))))
+    (list (make-instance 'custom-section :name name :placement placement
+                                         :bytes (parse-strings c)))))
+
+(defun parse-field (group leading ctx)
+  "The nodes of top-level field GROUP; the first takes LEADING comments."
+  (let ((*pending* '())
+        (c (group-cursor group)))
+    (let* ((head (cnext c))
+           (text (and (tok-p head) (tok-text head)))
+           (nodes (cond ((custom-head-p group) (parse-custom-field c))
+                        ((not (kw-p head))
+                         (syntax-error-at (or head group) "unexpected token ~A: expected a module field"
+                                          (item-text head)))
+                        ((string= text "type") (parse-type-field c))
+                        ((string= text "func") (parse-func-field c ctx group))
+                        ((string= text "table") (parse-table-field c ctx))
+                        ((string= text "memory") (parse-memory-field c ctx))
+                        ((string= text "global") (parse-global-field c ctx))
+                        ((string= text "import") (parse-import-field c ctx group))
+                        ((string= text "export") (parse-export-field c))
+                        ((string= text "start") (parse-start-field c ctx group))
+                        ((string= text "elem") (parse-elem-field c))
+                        ((string= text "data") (parse-data-field c))
+                        (t (syntax-error-at head "unknown module field ~A" text)))))
+      (expect-end c)
+      (let ((primary (first nodes)))
+        (setf (slot-value primary 'comments) leading
+              (slot-value primary 'trailing-comments) (drain)))
+      nodes)))
+
+(defun note-fields (ctx nodes)
+  (dolist (node nodes)
+    (typecase node
+      ((or func table memory global) (setf (mctx-defined ctx) t))
+      (start (setf (mctx-start ctx) t)))))
+
+(defun ctx-for-fields (fields)
+  (let ((ctx (make-mctx)))
+    (note-fields ctx fields)
+    ctx))
+
+(defun parse-module-fields (c ctx)
+  "Fields from cursor C, each under a SKIP-FIELD restart.
+Values: fields, references (source order) and type-use entries."
+  (let ((fields '()) (refs '()) (uses '()))
+    (loop for item = (cpeek c)
+          while item
+          do (cnext c)
+             (unless (grp-p item) (unexpected item))
+             (let ((leading (drain)))
+               (restart-case
+                   (let ((*refs* '()) (*type-uses* '()) (*func* nil) (*labels* '()))
+                     (let ((nodes (parse-field item leading ctx)))
+                       (note-fields ctx nodes)
+                       (setf fields (revappend nodes fields)
+                             refs (append *refs* refs)
+                             uses (append *type-uses* uses))))
+                 (skip-field ()
+                   :report "Drop this module field and go on with the next one."
+                   nil))))
+    (values (nreverse fields) (nreverse refs) (nreverse uses))))
+
+;;; Resolution
+
+(defun node-name (node)
+  (typecase node
+    (type-def (type-def-name node))
+    (func (func-name node))
+    (table (table-name node))
+    (memory (memory-name node))
+    (global (global-name node))
+    (element-segment (elem-name node))
+    (data-segment (data-name node))))
+
+(defun index-spaces (fields)
+  "Space keyword -> (vector-of-nodes . name-table), in field order."
+  (let ((spaces (make-hash-table :test 'eq)))
+    (flet ((add (space node)
+             (let ((entry (or (gethash space spaces)
+                              (setf (gethash space spaces)
+                                    (cons (make-array 8 :adjustable t :fill-pointer 0)
+                                          (make-hash-table :test 'equal)))))
+                   (name (node-name node)))
+               (when name
+                 (when (gethash name (cdr entry))
+                   (syntax-error-at (and *def-pos* (gethash node *def-pos*))
+                                    "duplicate ~(~A~) $~A" space name))
+                 (setf (gethash name (cdr entry)) (fill-pointer (car entry))))
+               (vector-push-extend node (car entry)))))
+      (dolist (field fields)
+        (typecase field
+          (type-def (add :type field))
+          (wasm-import (add (import-kind field) (import-desc field)))
+          (func (add :func field))
+          (table (add :table field))
+          (memory (add :memory field))
+          (global (add :global field))
+          (element-segment (add :elem field))
+          (data-segment (add :data field)))))
+    spaces))
+
+(defun lookup-ref (ref spaces)
+  (let ((entry (gethash (ref-space ref) spaces)))
+    (cond ((ref-target ref)
+           (and entry (position (ref-target ref) (car entry))))
+          ((eq (ref-space ref) :label) nil)
+          ((eq (ref-space ref) :local)
+           (let ((func (ref-func ref)))
+             (and func
+                  (position (ref-name ref)
+                            (append (mapcar #'car (type-use-params (func-type-use func)))
+                                    (mapcar #'car (func-locals func)))
+                            :test #'equal))))
+          (t (and entry (gethash (ref-name ref) (cdr entry)))))))
+
+(defun resolve-ref (ref spaces)
+  (setf (slot-value (ref-idx ref) 'value)
+        (or (lookup-ref ref spaces)
+            (multiple-value-bind (line column) (position-of (ref-where ref))
+              (restart-case
+                  (error 'wat-unknown-identifier
+                         :line line :column column :name (ref-name ref) :space (ref-space ref)
+                         :message (format nil "unknown ~(~A~) $~A" (ref-space ref) (ref-name ref)))
+                (use-value (index)
+                  :report "Use an integer index for this identifier."
+                  :interactive (lambda ()
+                                 (format *query-io* "Index: ")
+                                 (finish-output *query-io*)
+                                 (list (parse-integer (read-line *query-io*))))
+                  (check-type index (integer 0))
+                  index))))))
+
+(defun same-val-types-p (a b)
+  (and (= (length a) (length b)) (every #'model-equal a b)))
+
+(defun fill-type-use (entry spaces)
+  (let* ((use (tu-entry-use entry))
+         (index (idx-value (type-use-index use)))
+         (types (car (gethash :type spaces)))
+         (def (and types (< index (length types)) (aref types index))))
+    (cond (def
+           (let ((sig (type-def-type def)))
+             (if (tu-entry-written entry)
+                 (unless (and (same-val-types-p (mapcar #'cdr (type-use-params use))
+                                                (mapcar #'cdr (func-type-params sig)))
+                              (same-val-types-p (type-use-results use) (func-type-results sig)))
+                   (syntax-error-at (tu-entry-where entry) "inline function type does not match its (type ~A)"
+                                    index))
+                 (setf (slot-value use 'params)
+                       (mapcar (lambda (p) (cons nil (cdr p))) (func-type-params sig))
+                       (slot-value use 'results) (copy-list (func-type-results sig))))))
+          ((tu-entry-written entry)
+           (syntax-error-at (tu-entry-where entry) "unknown type ~A" index)))))
+
+(defun resolve (fields refs uses)
+  "Resolve REFS and fill USES against the index spaces of FIELDS."
+  (let ((spaces (index-spaces fields)))
+    (dolist (ref refs)
+      (unless (eq (ref-space ref) :local) (resolve-ref ref spaces)))
+    (dolist (entry uses)
+      (fill-type-use entry spaces))
+    (dolist (ref refs)
+      (when (eq (ref-space ref) :local) (resolve-ref ref spaces)))))
+
+;;; Modules
+
+(defun parse-module-group (group leading)
+  "The module of the (module ...) GROUP."
+  (let ((*pending* '())
+        (c (enter group))
+        (ctx (make-mctx)))
+    (let ((id (opt-id c)))
+      (multiple-value-bind (fields refs uses) (parse-module-fields c ctx)
+        (let ((trailing (drain)))
+          (resolve fields refs uses)
+          (make-instance 'wasm-module :name (id-name id) :fields fields
+                                      :comments leading :trailing-comments trailing))))))
+
+(defun parse-module-items (items)
+  "The module of top-level ITEMS: one (module ...) or bare fields."
+  (let ((*pending* '())
+        (c (make-cur items nil)))
+    (let ((first (cpeek c)))
+      (cond ((head-p first "module")
+             (cnext c)
+             (let ((module (parse-module-group first (drain))))
+               (expect-end c)
+               (setf (slot-value module 'trailing-comments)
+                     (append (node-trailing-comments module) (drain)))
+               module))
+            ((field-group-p first)
+             (multiple-value-bind (fields refs uses) (parse-module-fields c (make-mctx))
+               (let ((trailing (drain)))
+                 (resolve fields refs uses)
+                 (make-instance 'wasm-module :fields fields :trailing-comments trailing))))
+            (t (syntax-error-at (or first (cons 1 1)) "unexpected token ~A: expected a module"
+                                (item-text first)))))))
+
+;;; Sources and entry points
+
+(defun read-octets (pathname)
+  (with-open-file (in pathname :element-type '(unsigned-byte 8))
+    (let ((octets (make-array (file-length in) :element-type '(unsigned-byte 8))))
+      (let ((n (read-sequence octets in)))
+        (if (= n (length octets)) octets (subseq octets 0 n))))))
+
+(defun read-stream-text (stream)
+  (if (subtypep (stream-element-type stream) 'character)
+      (with-output-to-string (out)
+        (loop for line = (read-line stream nil nil)
+              while line
+              do (write-string line out) (terpri out)))
+      (octets-string (let ((out (make-array 0 :element-type '(unsigned-byte 8)
+                                              :adjustable t :fill-pointer 0)))
+                       (loop for b = (read-byte stream nil nil)
+                             while b do (vector-push-extend b out))
+                       out)
+                     (cons 1 1))))
+
+(defun source-string (source)
+  "SOURCE as a string: a string, a character or octet stream, a UTF-8 octet
+vector, or a pathname read as octets."
+  (etypecase source
+    (string source)
+    (pathname (octets-string (read-octets source) (cons 1 1)))
+    ((vector (unsigned-byte 8)) (octets-string source (cons 1 1)))
+    (stream (read-stream-text source))))
+
+(defun read-wat (source)
+  "Read SOURCE (string, character stream, UTF-8 octet vector or pathname) as a
+wasm-module: one (module ...) or bare module fields."
+  (let ((*def-pos* (make-hash-table :test 'eq)))
+    (parse-module-items (lex (source-string source)))))
+
+(defun read-wat-input (source &key module)
+  "Read SOURCE as a module, module fields or instructions.
+Values: the object and its kind (:module, :fields or :instructions). Ids in
+fields and instructions resolve against MODULE, new fields appended to it."
+  (let* ((items (lex (source-string source)))
+         (*def-pos* (make-hash-table :test 'eq))
+         (*pending* '())
+         (c (make-cur items nil))
+         (first (cpeek c))
+         (old-fields (and module (module-fields module))))
+    (cond ((head-p first "module")
+           (values (parse-module-items items) :module))
+          ((field-group-p first)
+           (multiple-value-bind (fields refs uses)
+               (parse-module-fields c (ctx-for-fields old-fields))
+             (resolve (append old-fields fields) refs uses)
+             (values fields :fields)))
+          (t
+           (let ((*refs* '()) (*type-uses* '()) (*labels* '()) (*func* nil))
+             (let ((instrs (parse-instrs c)))
+               (resolve old-fields (reverse *refs*) (reverse *type-uses*))
+               (values instrs :instructions)))))))

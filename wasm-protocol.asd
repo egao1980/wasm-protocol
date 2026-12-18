@@ -1,12 +1,20 @@
 (defsystem "wasm-protocol"
-  :version "0.0.1"
+  :version "0.1.0"
   :description "WebAssembly modules as Lisp data for cl-stack: module model, WAT text with comments, binary format, validator, engine protocol"
   :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ("encoding-protocol")
   :pathname "src"
   :serial t
-  :components ((:file "package"))
+  :components ((:file "package")
+               (:file "conditions")
+               (:file "lexer")
+               (:file "model")
+               (:file "ops")
+               (:file "numbers")
+               (:file "parser")
+               (:file "printer")
+               (:file "wast"))
   :in-order-to ((test-op (test-op "wasm-protocol/tests"))))
 
 (defsystem "wasm-protocol/tests"

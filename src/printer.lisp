@@ -1,0 +1,364 @@
+(in-package #:wasm-protocol)
+
+;;; Printer. Every node starts on its own line; leading comments go on the
+;;; lines before it, trailing comments before its ) or end / else.
+
+(defvar *out* *standard-output*)
+(defvar *indent* 0)
+(defvar *style* :folded)
+(defvar *funcs* nil "Function index space of the module being printed, or NIL.")
+
+(defun emit-line (control &rest args)
+  (loop repeat *indent* do (write-string "  " *out*))
+  (apply #'format *out* control args)
+  (terpri *out*))
+
+(defmacro indented (&body body)
+  `(let ((*indent* (1+ *indent*))) ,@body))
+
+(defun emit-comments (comments)
+  (dolist (comment comments)
+    (if (eq (comment-kind comment) :line)
+        (emit-line ";;~A" (comment-text comment))
+        (emit-line "(;~A;)" (comment-text comment)))))
+
+(defun emit-node (node header &optional body)
+  "Print NODE as (HEADER ...): BODY, a function, prints its inner lines."
+  (emit-comments (node-comments node))
+  (if (and (null body) (null (node-trailing-comments node)))
+      (emit-line "(~A)" header)
+      (progn
+        (emit-line "(~A" header)
+        (indented
+          (when body (funcall body))
+          (emit-comments (node-trailing-comments node)))
+        (emit-line ")"))))
+
+;;; Text of small parts
+
+(defun idx-text (idx)
+  (if (idx-name idx)
+      (format nil "$~A" (idx-name idx))
+      (format nil "~D" (idx-value idx))))
+
+(defun bytes-text (octets)
+  (with-output-to-string (s)
+    (write-char #\" s)
+    (loop for b across octets
+          do (if (and (<= #x20 b #x7E) (/= b 34) (/= b 92))
+                 (write-char (code-char b) s)
+                 (format s "\\~(~2,'0X~)" b)))
+    (write-char #\" s)))
+
+(defun name-text (string)
+  (bytes-text (utf-8-octets string)))
+
+(defun vt-text (type)
+  (etypecase type
+    (num-type (string-downcase (symbol-name (num-type-kind type))))
+    (ref-type (ecase (ref-type-heap-type type)
+                (:func "funcref")
+                (:extern "externref")))))
+
+(defun params-text (params)
+  (format nil "~{~A~}"
+          (mapcar (lambda (p)
+                    (format nil " (param~@[ $~A~] ~A)" (car p) (vt-text (cdr p))))
+                  params)))
+
+(defun results-text (results)
+  (format nil "~{ (result ~A)~}" (mapcar #'vt-text results)))
+
+(defun type-use-text (use)
+  "Text of USE with a leading space, or the empty string."
+  (concatenate 'string
+               (if (type-use-index use)
+                   (format nil " (type ~A)" (idx-text (type-use-index use)))
+                   "")
+               (params-text (type-use-params use))
+               (results-text (type-use-results use))))
+
+(defun limits-text (limits)
+  (format nil "~D~@[ ~D~]" (limits-min limits) (limits-max limits)))
+
+(defun global-type-text (global)
+  (if (global-mutable global)
+      (format nil "(mut ~A)" (vt-text (global-val-type global)))
+      (vt-text (global-val-type global))))
+
+(defun name-part (name)
+  (if name (format nil " $~A" name) ""))
+
+;;; Instructions
+
+(defun memarg-text (memarg info)
+  (format nil "~:[ offset=~D~;~*~]~:[ align=~D~;~*~]"
+          (zerop (memarg-offset memarg)) (memarg-offset memarg)
+          (eql (memarg-align memarg) (and info (op-info-align info))) (memarg-align memarg)))
+
+(defun float-arg-text (arg bits)
+  (case arg
+    (:nan-canonical "nan:canonical")
+    (:nan-arithmetic "nan:arithmetic")
+    (t (float-bits-text arg bits))))
+
+(defun plain-text (insn)
+  (let* ((op (instruction-op insn))
+         (info (op-info-of op))
+         (args (instruction-args insn)))
+    (with-output-to-string (s)
+      (write-string (op-name op) s)
+      (case (and info (op-info-imm info))
+        ((:i32 :i64 :ref-extern) (format s " ~D" (first args)))
+        (:f32 (format s " ~A" (float-arg-text (first args) 32)))
+        (:f64 (format s " ~A" (float-arg-text (first args) 64)))
+        (:memarg (write-string (memarg-text (first args) info) s))
+        (:call-indirect (format s " ~A~A" (idx-text (first args)) (type-use-text (second args))))
+        (:select (when args
+                   (format s " (result~{ ~A~})" (mapcar #'vt-text (first args)))))
+        (:heap-type (format s " ~(~A~)" (first args)))
+        ((:memory :memory-copy) nil)
+        (:memory-init (format s " ~A" (idx-text (second args))))
+        (t (dolist (arg args)
+             (when (typep arg 'idx) (format s " ~A" (idx-text arg)))))))))
+
+(defun block-header (insn)
+  (format nil "~A~A~A" (op-name (instruction-op insn))
+          (name-part (instruction-label insn))
+          (let ((bt (instruction-block-type insn)))
+            (if bt (type-use-text bt) ""))))
+
+(defun print-flat (insn)
+  (emit-comments (node-comments insn))
+  (case (instruction-op insn)
+    ((:block :loop)
+     (emit-line "~A" (block-header insn))
+     (indented
+       (mapc #'print-flat (instruction-body insn))
+       (emit-comments (node-trailing-comments insn)))
+     (emit-line "end"))
+    (:if
+     (emit-line "~A" (block-header insn))
+     (indented
+       (mapc #'print-flat (instruction-body insn))
+       (emit-comments (node-trailing-comments insn)))
+     (when (or (instruction-else insn) (instruction-else-trailing-comments insn))
+       (emit-line "else")
+       (indented
+         (mapc #'print-flat (instruction-else insn))
+         (emit-comments (instruction-else-trailing-comments insn))))
+     (emit-line "end"))
+    (t (emit-line "~A" (plain-text insn)))))
+
+(defstruct (tree (:constructor make-tree (insn operands pushes)) (:copier nil))
+  insn operands pushes)
+
+(defun type-use-shape (use)
+  (values (length (type-use-params use)) (length (type-use-results use))))
+
+(defun stack-shape (insn)
+  "Values: how many operands INSN takes and how many results it leaves, or NIL."
+  (let* ((op (instruction-op insn))
+         (info (op-info-of op)))
+    (case op
+      ((:block :loop)
+       (values nil (length (type-use-results (instruction-block-type insn)))))
+      (:if (values 1 (length (type-use-results (instruction-block-type insn)))))
+      (:call
+       (let* ((index (idx-value (first (instruction-args insn))))
+              (callee (and *funcs* (integerp index) (< index (length *funcs*))
+                           (aref *funcs* index))))
+         (if callee (type-use-shape (func-type-use callee)) (values nil nil))))
+      (:call_indirect
+       (multiple-value-bind (params results) (type-use-shape (second (instruction-args insn)))
+         (values (1+ params) results)))
+      (t (if info
+             (values (op-info-pops info) (op-info-pushes info))
+             (values nil nil))))))
+
+(defun fold-seq (instrs)
+  "Trees over INSTRS: each instruction takes contiguous preceding trees as
+operands, so unfolding the trees gives INSTRS back in order."
+  (let ((stack '()))
+    (dolist (insn instrs (nreverse stack))
+      (multiple-value-bind (pops pushes) (stack-shape insn)
+        (let ((avail (loop for tree in stack while (eql 1 (tree-pushes tree)) count t)))
+          (if (and pops (plusp pops) (<= pops avail))
+              (let ((operands (reverse (subseq stack 0 pops))))
+                (setf stack (cons (make-tree insn operands pushes) (nthcdr pops stack))))
+              (push (make-tree insn '() pushes) stack)))))))
+
+(defun print-folded-seq (instrs)
+  (mapc #'print-tree (fold-seq instrs)))
+
+(defun print-tree (tree)
+  (let ((insn (tree-insn tree)))
+    (emit-comments (node-comments insn))
+    (case (instruction-op insn)
+      ((:block :loop)
+       (emit-line "(~A" (block-header insn))
+       (indented
+         (print-folded-seq (instruction-body insn))
+         (emit-comments (node-trailing-comments insn)))
+       (emit-line ")"))
+      (:if
+       (emit-line "(~A" (block-header insn))
+       (indented
+         (mapc #'print-tree (tree-operands tree))
+         (emit-line "(then")
+         (indented
+           (print-folded-seq (instruction-body insn))
+           (emit-comments (node-trailing-comments insn)))
+         (emit-line ")")
+         (when (or (instruction-else insn) (instruction-else-trailing-comments insn))
+           (emit-line "(else")
+           (indented
+             (print-folded-seq (instruction-else insn))
+             (emit-comments (instruction-else-trailing-comments insn)))
+           (emit-line ")")))
+       (emit-line ")"))
+      (t
+       (if (tree-operands tree)
+           (progn
+             (emit-line "(~A" (plain-text insn))
+             (indented (mapc #'print-tree (tree-operands tree)))
+             (emit-line ")"))
+           (emit-line "(~A)" (plain-text insn)))))))
+
+(defun print-instrs (instrs)
+  (if (eq *style* :flat)
+      (mapc #'print-flat instrs)
+      (print-folded-seq instrs)))
+
+;;; Fields
+
+(defgeneric print-field (node)
+  (:documentation "Print module field NODE to *OUT*."))
+
+(defun import-desc-text (desc)
+  (etypecase desc
+    (func (format nil "(func~A~A)" (name-part (func-name desc))
+                  (type-use-text (func-type-use desc))))
+    (table (format nil "(table~A ~A ~A)" (name-part (table-name desc))
+                   (limits-text (table-limits desc)) (vt-text (table-ref-type desc))))
+    (memory (format nil "(memory~A ~A)" (name-part (memory-name desc))
+                    (limits-text (memory-limits desc))))
+    (global (format nil "(global~A ~A)" (name-part (global-name desc))
+                    (global-type-text desc)))))
+
+(defmethod print-field ((node type-def))
+  (let ((sig (type-def-type node)))
+    (emit-node node (format nil "type~A (func~A~A)" (name-part (type-def-name node))
+                            (params-text (func-type-params sig))
+                            (results-text (func-type-results sig))))))
+
+(defmethod print-field ((node func))
+  (emit-node node
+             (format nil "func~A~A~{~A~}" (name-part (func-name node))
+                     (type-use-text (func-type-use node))
+                     (mapcar (lambda (l)
+                               (format nil " (local~@[ $~A~] ~A)" (car l) (vt-text (cdr l))))
+                             (func-locals node)))
+             (when (func-body node)
+               (lambda () (print-instrs (func-body node))))))
+
+(defmethod print-field ((node table))
+  (emit-node node (format nil "table~A ~A ~A" (name-part (table-name node))
+                          (limits-text (table-limits node)) (vt-text (table-ref-type node)))))
+
+(defmethod print-field ((node memory))
+  (emit-node node (format nil "memory~A ~A" (name-part (memory-name node))
+                          (limits-text (memory-limits node)))))
+
+(defmethod print-field ((node global))
+  (emit-node node (format nil "global~A ~A" (name-part (global-name node))
+                          (global-type-text node))
+             (when (global-init node)
+               (lambda () (print-instrs (global-init node))))))
+
+(defmethod print-field ((node wasm-import))
+  (emit-node node (format nil "import ~A ~A ~A" (name-text (import-module node))
+                          (name-text (import-name node)) (import-desc-text (import-desc node)))))
+
+(defmethod print-field ((node wasm-export))
+  (emit-node node (format nil "export ~A (~(~A~) ~A)" (name-text (export-name node))
+                          (export-kind node) (idx-text (export-index node)))))
+
+(defmethod print-field ((node start))
+  (emit-node node (format nil "start ~A" (idx-text (start-func node)))))
+
+(defun print-offset (instrs)
+  (emit-line "(offset")
+  (indented (print-instrs instrs))
+  (emit-line ")"))
+
+(defmethod print-field ((node element-segment))
+  (emit-node node
+             (format nil "elem~A~A" (name-part (elem-name node))
+                     (case (elem-mode node)
+                       (:declarative " declare")
+                       (:active (format nil " (table ~A)" (idx-text (or (elem-table node)
+                                                                          (make-idx 0)))))
+                       (t "")))
+             (lambda ()
+               (when (eq (elem-mode node) :active)
+                 (print-offset (elem-offset node)))
+               (emit-line "~A" (vt-text (elem-ref-type node)))
+               (dolist (item (elem-items node))
+                 (emit-line "(item")
+                 (indented (print-instrs item))
+                 (emit-line ")")))))
+
+(defmethod print-field ((node data-segment))
+  (emit-node node
+             (format nil "data~A~A" (name-part (data-name node))
+                     (if (eq (data-mode node) :active)
+                         (format nil " (memory ~A)" (idx-text (or (data-memory node) (make-idx 0))))
+                         ""))
+             (lambda ()
+               (when (eq (data-mode node) :active)
+                 (print-offset (data-offset node)))
+               (emit-line "~A" (bytes-text (data-bytes node))))))
+
+(defmethod print-field ((node custom-section))
+  (emit-node node
+             (format nil "@custom ~A~@[ ~A~] ~A" (name-text (custom-name node))
+                     (let ((placement (custom-placement node)))
+                       (when placement
+                         (format nil "(~(~A~) ~A)" (first placement)
+                                 (keyword-text (second placement) *section-names*))))
+                     (bytes-text (custom-bytes node)))))
+
+(defmethod print-field ((node instruction))
+  (print-instrs (list node)))
+
+(defun func-space (module)
+  (coerce (loop for field in (module-fields module)
+                when (typep field 'func) collect field
+                when (and (typep field 'wasm-import) (eq (import-kind field) :func))
+                  collect (import-desc field))
+          'simple-vector))
+
+(defun print-module (module)
+  (let ((*funcs* (func-space module)))
+    (emit-node module (format nil "module~A" (name-part (module-name module)))
+               (when (module-fields module)
+                 (lambda () (mapc #'print-field (module-fields module)))))))
+
+(defun write-wat (object &key stream (style :folded))
+  "Print OBJECT (a wasm-module, a field, an instruction, or a list of fields or
+instructions) as WAT in STYLE :folded or :flat. Returns a string when STREAM is
+NIL, else OBJECT."
+  (check-type style (member :folded :flat))
+  (flet ((emit (out)
+           (let ((*out* out) (*indent* 0) (*style* style))
+             (etypecase object
+               (wasm-module (print-module object))
+               (instruction (print-instrs (list object)))
+               (list (if (every (lambda (x) (typep x 'instruction)) object)
+                         (print-instrs object)
+                         (mapc #'print-field object)))
+               (wasm-node (print-field object))))))
+    (if stream
+        (progn (emit stream) object)
+        (with-output-to-string (out) (emit out)))))
