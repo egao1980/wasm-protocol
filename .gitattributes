@@ -3,3 +3,5 @@
 *.asd text eol=lf
 *.ros text eol=lf
 tests/fixtures/spec/** -text
+*.wasm binary
+tests/fixtures/reference/** -text
