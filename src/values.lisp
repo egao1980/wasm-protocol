@@ -89,7 +89,7 @@ or :nan. No NaN ever passes through a host float."
                   (mantissa (if (zerop exponent) fraction (logior fraction (ash 1 (1- p)))))
                   (magnitude (scale-float (float mantissa one)
                                           (- (max exponent 1) bias (1- p)))))
-             (if negative (float-sign (- one) magnitude) magnitude)))
+             (if negative (- magnitude) magnitude)))
           ((zerop fraction) (if negative :-infinity :infinity))
           (t :nan))))
 
