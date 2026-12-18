@@ -945,6 +945,24 @@ Values: fields, references (source order) and type-use entries."
     (element-segment (elem-name node))
     (data-segment (data-name node))))
 
+(defun redefinitions (old-fields new-fields)
+  "The alist ((NEW . OLD) ...), in the order of NEW-FIELDS: each NEW, a named
+field of NEW-FIELDS, redefines OLD, the field of OLD-FIELDS of the same class
+and name. A field never redefines an import (an import is a WASM-IMPORT, not
+the class of its description), and each OLD is redefined at most once: a
+second NEW of that name stays a duplicate."
+  (let ((replaces '()))
+    (dolist (new new-fields (nreverse replaces))
+      (let* ((name (node-name new))
+             (old (and name
+                       (find-if (lambda (old)
+                                  (and (eq (class-of old) (class-of new))
+                                       (equal (node-name old) name)
+                                       (not (rassoc old replaces :test #'eq))))
+                                old-fields))))
+        (when old
+          (push (cons new old) replaces))))))
+
 (defun index-spaces (fields)
   "Space keyword -> (vector-of-nodes . name-table), in field order."
   (let ((spaces (make-hash-table :test 'eq)))
@@ -1121,10 +1139,22 @@ wasm-module: one (module ...) or bare module fields."
   (let ((*def-pos* (make-hash-table :test 'eq)))
     (parse-module-items (lex (source-string source)))))
 
-(defun read-wat-input (source &key module)
+(defun read-wat-input (source &key module redefine)
   "Read SOURCE as a module, module fields or instructions.
-Values: the object and its kind (:module, :fields or :instructions). Ids in
-fields and instructions resolve against MODULE, new fields appended to it."
+Values: the object, its kind (:module, :fields or :instructions) and, for
+fields, the redefinitions. Ids in fields and instructions resolve against
+MODULE; new fields are appended after its fields. A field whose $name MODULE
+already defines, in the same index space, is a duplicate (WAT-SYNTAX-ERROR)
+unless REDEFINE is true and MODULE's field of that name has the same class
+(func for func, global for global, ...): then the new field redefines it,
+takes its index, and every reference to the name, in the field itself and in
+the other fields read, resolves to that index; a redefinition adds no index.
+An import is not redefined by a definition, and a name defined twice in
+SOURCE is still a duplicate. The third value is the alist ((NEW . OLD) ...)
+in input order, NEW the field read and OLD MODULE's field, ready for
+VALIDATE-FIELDS :REPLACES; it is NIL when nothing is redefined, without
+REDEFINE or MODULE, and for :module and :instructions input. MODULE is not
+modified."
   (let* ((items (lex (source-string source)))
          (*def-pos* (make-hash-table :test 'eq))
          (*pending* '())
@@ -1132,14 +1162,22 @@ fields and instructions resolve against MODULE, new fields appended to it."
          (first (cpeek c))
          (old-fields (and module (module-fields module))))
     (cond ((head-p first "module")
-           (values (parse-module-items items) :module))
+           (values (parse-module-items items) :module nil))
           ((field-group-p first)
            (multiple-value-bind (fields refs uses)
                (parse-module-fields c (ctx-for-fields old-fields))
-             (resolve (append old-fields fields) refs uses)
-             (values fields :fields)))
+             (let ((replaces (and redefine (redefinitions old-fields fields))))
+               ;; NEW takes OLD's place, so names and inline-export targets
+               ;; both resolve to OLD's index; the rest are appended.
+               (resolve (append (mapcar (lambda (old)
+                                          (or (car (rassoc old replaces :test #'eq)) old))
+                                        old-fields)
+                                (remove-if (lambda (new) (assoc new replaces :test #'eq))
+                                           fields))
+                        refs uses)
+               (values fields :fields replaces))))
           (t
            (let ((*refs* '()) (*type-uses* '()) (*labels* '()) (*func* nil))
              (let ((instrs (parse-instrs c)))
                (resolve old-fields (reverse *refs*) (reverse *type-uses*))
-               (values instrs :instructions)))))))
+               (values instrs :instructions nil)))))))
