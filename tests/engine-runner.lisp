@@ -1,0 +1,109 @@
+(in-package #:wasm-protocol/engine-tests)
+
+;;; Slice 4: the conformance runner over hand-written scripts
+;;; (tests/fixtures/engine/). Failing commands carry ";; expect-fail" on their
+;;; first line.
+
+(defun expected-failure-lines (path)
+  (with-open-file (in path :external-format :utf-8)
+    (loop for line = (read-line in nil)
+          for n from 1
+          while line
+          when (search ";; expect-fail" line)
+            collect n)))
+
+(defun runner-engine ()
+  (engine :max-depth 50 :fuel 100000))
+
+(defparameter *all-kinds-counts*
+  '((:module 3 4) (:assert-return 15 21) (:invoke 1 2) (:assert-trap 5 8)
+    (:assert-exhaustion 1 2) (:assert-malformed 2 3) (:assert-invalid 1 3)
+    (:register 1 1) (:assert-unlinkable 2 3) (:assert-uninstantiable 1 2))
+  "(kind passed total) of all-kinds.wast, kinds in order of first appearance.")
+
+(deftest runner-counts-per-kind
+  (let ((report (run-wast (engine-fixture "all-kinds.wast") (runner-engine))))
+    (ok (typep report 'wast-report))
+    (ok (equal "all-kinds.wast" (wast-report-name report)) "named after the file")
+    (ok (equal (mapcar #'first *all-kinds-counts*) (wast-report-kinds report))
+        "kinds in order of first appearance")
+    (dolist (row *all-kinds-counts*)
+      (ok (eql (second row) (wast-report-passed report (first row)))
+          (format nil "~(~A~) passed ~D" (first row) (second row)))
+      (ok (eql (third row) (wast-report-total report (first row)))
+          (format nil "~(~A~) total ~D" (first row) (third row))))
+    (ok (eql 0 (wast-report-total report :get)) "a kind that does not occur counts 0")
+    (ok (eql 0 (wast-report-passed report :get)))))
+
+(deftest runner-failures
+  (let* ((path (engine-fixture "all-kinds.wast"))
+         (report (run-wast path (runner-engine)))
+         (failures (wast-report-failures report)))
+    (ok (equal (expected-failure-lines path) (mapcar #'wast-failure-line failures))
+        "exactly the marked commands fail, in script order")
+    (ok (every (lambda (f) (typep f 'wast-failure)) failures))
+    (ok (every (lambda (f) (and (stringp (wast-failure-reason f))
+                                (plusp (length (wast-failure-reason f)))))
+               failures)
+        "every failure has a reason")
+    (ok (equal '(:assert-return :assert-return :assert-return :assert-return :assert-return
+                 :assert-return :assert-trap :assert-trap :assert-exhaustion :assert-malformed
+                 :assert-invalid :assert-invalid :assert-unlinkable :assert-trap
+                 :assert-uninstantiable :module :invoke)
+               (mapcar #'wast-failure-kind failures)))
+    (let ((mul (find-if (lambda (f) (search "mul" (or (wast-failure-reason f) ""))) failures)))
+      (ok mul "the engine's Lisp error is the reason of its command"))))
+
+(deftest runner-summary
+  (let ((report (run-wast (engine-fixture "all-kinds.wast") (runner-engine))))
+    (ok (equal (concatenate 'string
+                            "all-kinds.wast: module 3/4, assert_return 15/21, invoke 1/2, "
+                            "assert_trap 5/8, assert_exhaustion 1/2, assert_malformed 2/3, "
+                            "assert_invalid 1/3, register 1/1, assert_unlinkable 2/3, "
+                            "assert_uninstantiable 1/2")
+               (wast-report-summary report)))))
+
+(deftest runner-sources
+  (let ((text "(module (func (export `one`) (result i32) (i32.const 1)))
+               (assert_return (invoke `one`) (i32.const 1))"))
+    (let ((report (run-wast (w text) (runner-engine))))
+      (ok (equal "wast" (wast-report-name report)) "a string source: the default name")
+      (ok (eql 1 (wast-report-passed report :assert-return))))
+    (let ((report (run-wast (read-wast (w text)) (runner-engine) :name "listed")))
+      (ok (equal "listed" (wast-report-name report)) "a list of commands, NAME given")
+      (ok (eql 1 (wast-report-total report :module)))
+      (ok (null (wast-report-failures report))))))
+
+(deftest runner-unreadable-script
+  (let ((report (value-or-condition
+                  (run-wast "(module) (assert_return (invoke \"x\")" (runner-engine)))))
+    (ok (typep report 'wast-report) "no condition escapes")
+    (when (typep report 'wast-report)
+      (ok (equal '(:script) (mapcar #'wast-failure-kind (wast-report-failures report))))
+      (ok (eql 1 (wast-report-total report :script)))
+      (ok (eql 0 (wast-report-passed report :script))))))
+
+(deftest runner-registry-and-output
+  (let* ((provider (inst "(module (func (export `nine`) (result i32) (i32.const 9)))"))
+         (output (make-string-output-stream))
+         (report (run-wast (w "(module (import `extra` `nine` (func $n (result i32)))
+                                       (import `spectest` `print_i32` (func $p (param i32)))
+                                       (func (export `run`) (result i32) (call $p (i32.const 5)) (call $n)))
+                               (assert_return (invoke `run`) (i32.const 9))")
+                           (runner-engine)
+                           :registry `(("extra" . ,provider))
+                           :output output)))
+    (ok (eql 1 (wast-report-passed report :assert-return)) "REGISTRY modules are importable")
+    (ok (starts-with "print_i32" (get-output-stream-string output)) "spectest prints to OUTPUT")))
+
+(deftest runner-files
+  (let ((reports (run-wast-files (list (engine-fixture "all-kinds.wast")
+                                       (engine-fixture "second.wast"))
+                                 (runner-engine))))
+    (ok (= 2 (length reports)))
+    (ok (equal '("all-kinds.wast" "second.wast") (mapcar #'wast-report-name reports)))
+    (let ((second (second reports)))
+      (ok (eql 1 (wast-report-passed second :assert-return)))
+      (ok (eql 2 (wast-report-total second :assert-return)))
+      (ok (equal (expected-failure-lines (engine-fixture "second.wast"))
+                 (mapcar #'wast-failure-line (wast-report-failures second)))))))

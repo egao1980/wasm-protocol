@@ -19,11 +19,25 @@
                (:file "binary-writer")
                (:file "binary-reader")
                (:file "validate-expr")
-               (:file "validate"))
+               (:file "validate")
+               (:file "values")
+               (:file "engine-conditions")
+               (:file "engine")
+               (:file "host")
+               (:file "capabilities"))
   :in-order-to ((test-op (test-op "wasm-protocol/tests"))))
 
+(defsystem "wasm-protocol/conformance"
+  :description "Runs WebAssembly spec .wast scripts against any wasm-protocol engine; the spectest host module"
+  :depends-on ("wasm-protocol")
+  :pathname "conformance"
+  :serial t
+  :components ((:file "package")
+               (:file "spectest")
+               (:file "runner")))
+
 (defsystem "wasm-protocol/tests"
-  :depends-on ("wasm-protocol" "rove")
+  :depends-on ("wasm-protocol" "wasm-protocol/conformance" "rove")
   :pathname "tests"
   :serial t
   :components ((:file "package")
@@ -43,7 +57,19 @@
                (:file "binary-errors")
                (:file "binary-spec")
                (:file "validate")
-               (:file "validate-spec"))
+               (:file "validate-spec")
+               (:file "engine-package")
+               (:file "test-engine")
+               (:file "engine-values")
+               (:file "engine-conditions")
+               (:file "engine-capabilities")
+               (:file "engine-instantiate")
+               (:file "engine-invoke")
+               (:file "engine-state")
+               (:file "engine-limits")
+               (:file "engine-spectest")
+               (:file "engine-runner")
+               (:file "engine-runner-spec"))
   :perform (test-op (o c)
                     (unless (symbol-call :rove :run c)
                       (error "Tests failed: ~A" (component-name c)))))
