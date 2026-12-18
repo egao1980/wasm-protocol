@@ -91,7 +91,7 @@
                        ")"))))
     (dolist (style '(:folded :flat))
       (let ((text (write-wat mod :style style)))
-        (ok (contains ";;@think 3" text) style)
+        (ok (contains ";;@think 3" text) (format nil "~A keeps ;;@think 3" style))
         (ok (contains "(; block ;)" text))
         (ok (contains "(; a (; nested ;) ;)" text))
         (ok (contains ";; head" text))
