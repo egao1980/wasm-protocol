@@ -1,7 +1,7 @@
 (in-package #:wasm-protocol)
 
-;;; Octet output, octet input with offsets, LEB128 and the byte tables of the
-;;; binary format. LEB128 lives here until encoding-protocol carries it.
+;;; Octet output, octet input with offsets, LEB128 (encoding-protocol's, with
+;;; the WebAssembly error messages) and the byte tables of the binary format.
 
 ;;; Output: an adjustable octet vector with a fill pointer.
 
@@ -16,22 +16,11 @@
 
 (defun out-u (sink n)
   "N as unsigned LEB128, minimal."
-  (loop
-    (let ((b (logand n #x7f)))
-      (setf n (ash n -7))
-      (if (zerop n)
-          (return (out-byte sink b))
-          (out-byte sink (logior b #x80))))))
+  (encoding-protocol:encode-uleb128 n :into sink))
 
 (defun out-s (sink n)
   "N as signed LEB128, minimal."
-  (loop
-    (let ((b (logand n #x7f)))
-      (setf n (ash n -7))
-      (if (or (and (zerop n) (not (logbitp 6 b)))
-              (and (= n -1) (logbitp 6 b)))
-          (return (out-byte sink b))
-          (out-byte sink (logior b #x80))))))
+  (encoding-protocol:encode-sleb128 n :into sink))
 
 (defun out-fixed (sink value nbytes)
   "VALUE (an unsigned bit pattern) little-endian in NBYTES octets."
@@ -87,30 +76,27 @@ section) at OFFSET, clamped to the input length."
 
 (defun in-leb (cur bits signed)
   "An integer of BITS bits as (signed) LEB128, with the spec's length limit and
-unused-bit rules."
-  (let* ((start (bin-cur-pos cur))
-         (max (ceiling bits 7))
-         (used (- bits (* 7 (1- max))))
-         (result 0)
-         (shift 0))
-    (loop for i from 1
-          do (let ((byte (in-u8 cur)))
-               (when (= i max)
-                 (when (>= byte #x80)
-                   (binary-error cur start "integer representation too long"))
-                 (if signed
-                     (let ((rest (ash byte (- (1- used))))
-                           (width (- 8 used)))
-                       (unless (or (zerop rest) (= rest (1- (ash 1 width))))
-                         (binary-error cur start "integer too large")))
-                     (unless (zerop (ash byte (- used)))
-                       (binary-error cur start "integer too large"))))
-               (setf result (logior result (ash (logand byte #x7f) shift)))
-               (incf shift 7)
-               (when (< byte #x80)
-                 (return (if (and signed (logbitp (1- shift) result))
-                             (- result (ash 1 shift))
-                             result)))))))
+unused-bit rules. Errors carry the spec's messages at the integer's offset."
+  (let ((octets (bin-cur-octets cur))
+        (end (bin-cur-end cur)))
+    (handler-case
+        (multiple-value-bind (value next)
+            (if signed
+                (encoding-protocol:decode-sleb128 octets (bin-cur-pos cur) :end end :bits bits)
+                (encoding-protocol:decode-uleb128 octets (bin-cur-pos cur) :end end :bits bits))
+          (setf (bin-cur-pos cur) next)
+          value)
+      (encoding-protocol:leb128-decode-error (e)
+        (let ((start (encoding-protocol:leb128-decode-error-position e)))
+          (etypecase e
+            (encoding-protocol:leb128-too-long
+             (binary-error cur start "integer representation too long"))
+            (encoding-protocol:leb128-too-large
+             (binary-error cur start "integer too large"))
+            (encoding-protocol:leb128-truncated
+             (binary-error cur start (if (< end (length octets))
+                                         "unexpected end of section or function"
+                                         "unexpected end")))))))))
 
 (defun in-u32 (cur) (in-leb cur 32 nil))
 
