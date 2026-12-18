@@ -2,3 +2,230 @@
 
 ;;; Slice 4: engines, instances, externs, instantiate, invoke, state access.
 ;;; Contract stub: to implement.
+
+(defclass wasm-engine ()
+  ((max-depth :initarg :max-depth :initform 10000 :accessor engine-max-depth)
+   (fuel :initarg :fuel :initform nil :accessor engine-fuel))
+  (:documentation "Abstract engine. MAX-DEPTH and FUEL (NIL: no bound) are the
+defaults of every call. Engines subclass it."))
+
+(defclass wasm-instance ()
+  ((engine :initarg :engine :reader instance-engine)
+   (module :initarg :module :reader instance-module))
+  (:documentation "An instantiated module. Engines subclass it; the protocol fixes
+no index-space sizes."))
+
+;;; What an engine implements
+
+(defgeneric engine-instantiate (engine module externs)
+  (:documentation "Engine: instantiate MODULE with EXTERNS, one checked extern per
+import in import order. Returns a wasm-instance."))
+
+(defgeneric call-function (function args &key fuel max-depth)
+  (:documentation "Call FUNCTION with ARGS (wasm values). Returns a list of values.
+Engine for its functions; the protocol for host functions."))
+
+(defgeneric instance-exports (instance)
+  (:documentation "Engine: a list of (name . extern), in export order."))
+
+(defgeneric instance-extern (instance kind index)
+  (:documentation "Engine: the extern at INDEX of index space KIND (:func :table
+:memory :global), imports first; NIL when out of range."))
+
+(defgeneric extern-type (extern)
+  (:documentation "Engine: EXTERN's type as a fresh model node: a func-type, table,
+memory (current size as minimum) or global."))
+
+(defgeneric global-value (global)
+  (:documentation "Engine: the value of GLOBAL."))
+
+(defgeneric (setf global-value) (value global)
+  (:documentation "Engine; the protocol converts VALUE and refuses immutable
+globals. Engine methods must not specialise VALUE."))
+
+(defgeneric memory-size (memory)
+  (:documentation "Engine: the size of MEMORY in pages."))
+
+(defgeneric memory-grow (memory delta)
+  (:documentation "Engine: grow MEMORY by DELTA pages; the old size, or NIL."))
+
+(defgeneric memory-read (memory address length)
+  (:documentation "Engine: a fresh octet vector of LENGTH octets at ADDRESS. The
+protocol checks the bounds first."))
+
+(defgeneric memory-write (memory address octets)
+  (:documentation "Engine: write OCTETS at ADDRESS; returns OCTETS. The protocol
+checks the bounds first."))
+
+(defgeneric table-size (table)
+  (:documentation "Engine: the number of elements of TABLE."))
+
+(defgeneric table-grow (table delta &optional init)
+  (:documentation "Engine: grow TABLE by DELTA elements set to INIT (converted by
+the protocol, default :null); the old size, or NIL."))
+
+(defgeneric table-ref (table index)
+  (:documentation "Engine: the reference at INDEX. The protocol checks INDEX."))
+
+(defgeneric (setf table-ref) (value table index)
+  (:documentation "Engine; the protocol checks INDEX and converts VALUE. Engine
+methods must not specialise VALUE."))
+
+;;; Protocol defaults
+
+(defgeneric extern-kind (extern)
+  (:documentation "The kind of EXTERN: :func :table :memory :global (open to new
+kinds).")
+  (:method ((extern function-extern)) :func)
+  (:method ((extern global-extern)) :global)
+  (:method ((extern memory-extern)) :memory)
+  (:method ((extern table-extern)) :table))
+
+(defgeneric instance-export (instance name)
+  (:documentation "The extern INSTANCE exports as NAME, or NIL.")
+  (:method ((instance wasm-instance) name)
+    (cdr (assoc name (instance-exports instance) :test #'string=))))
+
+;;; Checks around state access, once for every engine
+
+(defun access-error (object control &rest arguments)
+  (error 'wasm-access-error :message (apply #'format nil control arguments)
+                            :object object))
+
+(defmethod (setf global-value) :around (value (global global-extern))
+  (let ((type (extern-type global)))
+    (unless (global-mutable type)
+      (access-error global "global is immutable"))
+    (call-next-method (to-wasm-value value (global-val-type type)) global)))
+
+(defun check-memory-range (memory address length)
+  (unless (and (typep address '(integer 0)) (typep length '(integer 0))
+               (<= (+ address length) (* (memory-size memory) 65536)))
+    (access-error memory "out of bounds memory access")))
+
+(defmethod memory-read :before ((memory memory-extern) address length)
+  (check-memory-range memory address length))
+
+(defmethod memory-write :before ((memory memory-extern) address octets)
+  (check-memory-range memory address (length octets)))
+
+(defun check-table-index (table index)
+  (unless (and (integerp index) (< -1 index (table-size table)))
+    (access-error table "out of bounds table access")))
+
+(defmethod table-ref :before ((table table-extern) index)
+  (check-table-index table index))
+
+(defmethod (setf table-ref) :around (value (table table-extern) index)
+  (check-table-index table index)
+  (call-next-method (to-wasm-value value (table-ref-type (extern-type table))) table index))
+
+(defmethod table-grow :around ((table table-extern) delta &optional (init :null))
+  (call-next-method table delta (to-wasm-value init (table-ref-type (extern-type table)))))
+
+;;; Linking
+
+(defun limits-match-p (provided wanted)
+  "PROVIDED limits match WANTED: min not smaller; when WANTED has a max, PROVIDED
+has one and it is not larger."
+  (and (>= (limits-min provided) (limits-min wanted))
+       (or (null (limits-max wanted))
+           (and (limits-max provided) (<= (limits-max provided) (limits-max wanted))))))
+
+(defun import-func-signature (import module)
+  (let* ((use (import-desc import))
+         (use (if (typep use 'func) (func-type-use use) use))
+         (params (type-use-params use))
+         (results (type-use-results use)))
+    (if (or params results (null (type-use-index use)))
+        (cons (mapcar #'cdr params) results)
+        (let* ((index (idx-value (type-use-index use)))
+               (def (nth index (module-types module)))
+               (type (and def (type-def-type def))))
+          (cons (mapcar #'cdr (func-type-params type)) (func-type-results type))))))
+
+(defun extern-matches-p (import extern module)
+  (and (typep extern 'wasm-extern)
+       (eq (extern-kind extern) (import-kind import))
+       (let ((desc (import-desc import))
+             (have (extern-type extern)))
+         (ecase (import-kind import)
+           (:func
+            (func-types-equivalent-p
+             (import-func-signature import module)
+             (cons (mapcar #'cdr (func-type-params have)) (func-type-results have))))
+           (:table
+            (and (same-types-p (list (table-ref-type desc)) (list (table-ref-type have)))
+                 (limits-match-p (table-limits have) (table-limits desc))))
+           (:memory
+            (limits-match-p (memory-limits have) (memory-limits desc)))
+           (:global
+            (and (eq (not (global-mutable desc)) (not (global-mutable have)))
+                 (same-types-p (list (global-val-type desc)) (list (global-val-type have)))))))))
+
+(defun provided-extern (imports import)
+  (let ((entry (assoc (import-module import) imports :test #'string=)))
+    (when entry
+      (let ((provider (cdr entry)))
+        (if (typep provider 'wasm-instance)
+            (instance-export provider (import-name import))
+            (cdr (assoc (import-name import) provider :test #'string=)))))))
+
+(defun resolve-import (imports import module)
+  "The checked extern for IMPORT. Signals wasm-link-error with a USE-VALUE restart;
+the extern supplied is checked again."
+  (let ((extern (provided-extern imports import)))
+    (loop
+      (let ((message (cond ((null extern) "unknown import")
+                           ((not (extern-matches-p import extern module))
+                            "incompatible import type"))))
+        (unless message (return extern))
+        (restart-case (error 'wasm-link-error :message message :import import :extern extern)
+          (use-value (new)
+            :report "Supply an extern for this import."
+            :interactive (lambda ()
+                           (format *query-io* "Extern (evaluated): ")
+                           (force-output *query-io*)
+                           (list (eval (read *query-io*))))
+            (setf extern new)))))))
+
+(defun instantiate (engine module &key imports (validate t))
+  "Instantiate MODULE on ENGINE. VALIDATE runs validate-module first. IMPORTS: an
+alist (module-name . provider), a provider a wasm-instance or an alist (name .
+extern); the first entry wins. Resolves every import (wasm-link-error), then
+calls ENGINE-INSTANTIATE."
+  (when validate (validate-module module))
+  (engine-instantiate engine module
+                      (mapcar (lambda (import) (resolve-import imports import module))
+                              (module-imports module))))
+
+;;; Calls
+
+(defun invocable (instance function)
+  (typecase function
+    (string
+     (let ((extern (instance-export instance function)))
+       (cond ((null extern) (access-error instance "unknown export ~S" function))
+             ((typep extern 'function-extern) extern)
+             (t (access-error instance "not a function: ~S" function)))))
+    (integer
+     (or (instance-extern instance :func function)
+         (access-error instance "unknown function ~D" function)))
+    (function-extern function)
+    (t (access-error instance "not a function: ~S" function))))
+
+(defun invoke (instance function args &key fuel max-depth)
+  "Call FUNCTION (an export name, a function index or a function-extern) of
+INSTANCE with ARGS, Lisp values converted against its params. FUEL and MAX-DEPTH
+bound this call (NIL: the engine's). Returns a list of values."
+  (let ((f (invocable instance function)))
+    (when fuel
+      (require-capability (instance-engine instance) :fuel 'invoke))
+    (let ((params (mapcar #'cdr (func-type-params (extern-type f)))))
+      (unless (and (listp args) (= (length args) (length params)))
+        (error 'wasm-value-error
+               :value args
+               :message (format nil "arity mismatch: ~D argument~:P, expected ~D"
+                                (if (listp args) (length args) 0) (length params))))
+      (call-function f (mapcar #'to-wasm-value args params)
+                     :fuel fuel :max-depth max-depth))))
