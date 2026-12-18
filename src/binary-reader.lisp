@@ -1,0 +1,712 @@
+(in-package #:wasm-protocol)
+
+;;; READ-WASM: a strict WebAssembly 2.0 binary reader. Names from the name
+;;; section and comments from the cl-stack.comments section are applied; other
+;;; custom sections stay custom-section fields with their placement.
+
+(defstruct (rstate (:conc-name rs-))
+  cur
+  (types (make-array 8 :adjustable t :fill-pointer 0))
+  (imports '())
+  (funcs '())
+  (tables '())
+  (memories '())
+  (globals '())
+  (exports '())
+  (start nil)
+  (elems '())
+  (datas '())
+  (items '())
+  (data-count nil)
+  (data-count-use nil)
+  (fixups '())
+  (labelled (make-hash-table :test 'eq))
+  (module-name nil))
+
+(defvar *rs* nil "The reader state.")
+(defvar *labelled* nil "Block instructions of the expression being read, newest first.")
+
+(defun fixup (idx space &optional aux)
+  (push (list idx space aux) (rs-fixups *rs*))
+  idx)
+
+(defun new-idx (value space &optional aux)
+  (fixup (make-idx value) space aux))
+
+;;; Sources
+
+(defun source-octets (source)
+  "SOURCE as a fresh simple octet vector."
+  (etypecase source
+    ((vector (unsigned-byte 8))
+     (let ((out (make-array (length source) :element-type '(unsigned-byte 8))))
+       (replace out source)
+       out))
+    (stream
+     (let ((out (make-sink))
+           (buffer (make-array 4096 :element-type '(unsigned-byte 8))))
+       (loop for n = (read-sequence buffer source)
+             do (loop for i below n do (vector-push-extend (aref buffer i) out))
+             while (= n (length buffer)))
+       (sink-octets out)))
+    (pathname (coerce (read-octets source) '(simple-array (unsigned-byte 8) (*))))))
+
+;;; Types and plain values
+
+(defun in-val-type (cur)
+  (let* ((start (bin-cur-pos cur))
+         (designator (cdr (assoc (in-u8 cur) *val-type-bytes*))))
+    (unless designator (binary-error cur start "malformed value type"))
+    (make-val-type designator)))
+
+(defun in-ref-type (cur)
+  (let* ((start (bin-cur-pos cur))
+         (byte (in-u8 cur)))
+    (case byte
+      (#x70 (make-val-type :funcref))
+      (#x6F (make-val-type :externref))
+      (t (binary-error cur start "malformed reference type")))))
+
+(defun in-limits (cur)
+  (let* ((start (bin-cur-pos cur))
+         (flag (in-u8 cur)))
+    (case flag
+      (0 (make-instance 'limits :minimum (in-u32 cur)))
+      (1 (let ((minimum (in-u32 cur)))
+           (make-instance 'limits :minimum minimum :maximum (in-u32 cur))))
+      (t (binary-error cur start "malformed limits flags")))))
+
+(defun in-mutability (cur)
+  (let* ((start (bin-cur-pos cur))
+         (byte (in-u8 cur)))
+    (case byte
+      (0 nil)
+      (1 t)
+      (t (binary-error cur start "malformed mutability")))))
+
+(defun in-vec (cur function)
+  (loop repeat (in-u32 cur) collect (funcall function)))
+
+(defun type-use-for (index)
+  "A type use of type INDEX with the params and results of that type."
+  (let* ((types (rs-types *rs*))
+         (def (and (< index (length types)) (aref types index)))
+         (sig (and def (type-def-type def))))
+    (make-instance 'type-use
+                   :index (new-idx index :type)
+                   :params (and sig (mapcar (lambda (p) (cons nil (cdr p)))
+                                            (func-type-params sig)))
+                   :results (and sig (copy-list (func-type-results sig))))))
+
+;;; Instructions
+
+(defun in-zero-byte (cur)
+  (let ((start (bin-cur-pos cur)))
+    (unless (zerop (in-u8 cur))
+      (binary-error cur start "zero byte expected"))))
+
+(defun in-block-type (cur)
+  (let ((byte (peek-u8 cur))
+        (start (bin-cur-pos cur)))
+    (cond ((eql byte #x40)
+           (in-u8 cur)
+           (make-instance 'type-use))
+          ((and byte (assoc byte *val-type-bytes*))
+           (make-instance 'type-use :results (list (in-val-type cur))))
+          (t
+           (let ((index (in-leb cur 33 t)))
+             (when (minusp index) (binary-error cur start "malformed block type"))
+             (type-use-for index))))))
+
+(defun in-memarg (cur)
+  (let* ((start (bin-cur-pos cur))
+         (align (in-u32 cur)))
+    (when (>= align 32) (binary-error cur start "malformed memop flags"))
+    (let ((offset (in-u32 cur)))
+      (make-instance 'memarg :offset offset :align (ash 1 align)
+                             :memory (new-idx 0 :memory)))))
+
+(defun label-idx (cur stack)
+  (let ((depth (in-u32 cur)))
+    (new-idx depth :label (nth depth stack))))
+
+(defun note-data-count-use (start)
+  (unless (rs-data-count-use *rs*)
+    (setf (rs-data-count-use *rs*) start)))
+
+(defun in-immediates (cur info stack func start)
+  (ecase (op-info-imm info)
+    (:none '())
+    (:label (list (label-idx cur stack)))
+    (:br-table (let ((labels (in-vec cur (lambda () (label-idx cur stack)))))
+                 (append labels (list (label-idx cur stack)))))
+    (:func (list (new-idx (in-u32 cur) :func)))
+    (:local (list (new-idx (in-u32 cur) :local func)))
+    (:global (list (new-idx (in-u32 cur) :global)))
+    (:table (list (new-idx (in-u32 cur) :table)))
+    (:elem (list (new-idx (in-u32 cur) :elem)))
+    (:data (note-data-count-use start)
+     (list (new-idx (in-u32 cur) :data)))
+    (:call-indirect (let* ((use (type-use-for (in-u32 cur)))
+                           (table (new-idx (in-u32 cur) :table)))
+                      (list table use)))
+    (:memarg (list (in-memarg cur)))
+    (:heap-type (let* ((at (bin-cur-pos cur))
+                       (heap (cdr (assoc (in-u8 cur) *heap-type-bytes*))))
+                  (unless heap (binary-error cur at "malformed reference type"))
+                  (list heap)))
+    (:table-copy (let ((dst (new-idx (in-u32 cur) :table)))
+                   (list dst (new-idx (in-u32 cur) :table))))
+    (:table-init (let ((elem (new-idx (in-u32 cur) :elem)))
+                   (list (new-idx (in-u32 cur) :table) elem)))
+    (:memory (in-zero-byte cur) (list (new-idx 0 :memory)))
+    (:memory-copy (in-zero-byte cur) (in-zero-byte cur)
+     (list (new-idx 0 :memory) (new-idx 0 :memory)))
+    (:memory-init (note-data-count-use start)
+     (let ((data (new-idx (in-u32 cur) :data)))
+       (in-zero-byte cur)
+       (list (new-idx 0 :memory) data)))
+    (:i32 (list (in-leb cur 32 t)))
+    (:i64 (list (in-leb cur 64 t)))
+    (:f32 (list (in-fixed cur 4)))
+    (:f64 (list (in-fixed cur 8)))))
+
+(defun in-instrs (cur stack func)
+  "Instructions up to END or ELSE. Values: the list, :END or :ELSE, and the
+offset of the terminator."
+  (let ((out '()))
+    (loop
+      (let* ((start (bin-cur-pos cur))
+             (byte (in-u8 cur)))
+        (case byte
+          (#x0B (return (values (nreverse out) :end start)))
+          (#x05 (return (values (nreverse out) :else start)))
+          (t (push (in-instr cur byte start stack func) out)))))))
+
+(defun in-instr (cur byte start stack func)
+  (let ((info (cond ((= byte #xFC) (gethash (in-u32 cur) *op-by-fc*))
+                    ((= byte #x1C) (find-op "select"))
+                    (t (aref *op-by-byte* byte)))))
+    (unless info (binary-error cur start "illegal opcode ~2,'0X" byte))
+    (case (op-info-imm info)
+      ((:block :loop :if)
+       (let ((insn (make-instance 'instruction :op (op-info-keyword info)
+                                               :block-type (in-block-type cur))))
+         (push insn *labelled*)
+         (let ((inner (cons insn stack)))
+           (multiple-value-bind (body end at) (in-instrs cur inner func)
+             (setf (slot-value insn 'body) body)
+             (when (eq end :else)
+               (unless (eq (op-info-keyword info) :if)
+                 (binary-error cur at "else outside if"))
+               (multiple-value-bind (else end2 at2) (in-instrs cur inner func)
+                 (when (eq end2 :else) (binary-error cur at2 "else outside if"))
+                 (setf (slot-value insn 'else) else)))))
+         insn))
+      (:select
+       (make-instance 'instruction :op :select
+                                   :args (if (= byte #x1C)
+                                             (list (in-vec cur (lambda () (in-val-type cur))))
+                                             '())))
+      (t (make-instance 'instruction :op (op-info-keyword info)
+                                     :args (in-immediates cur info stack func start))))))
+
+(defun in-expr (cur &optional func)
+  "An expression ending in END at its top level."
+  (multiple-value-bind (instrs end at) (in-instrs cur (list :body) func)
+    (when (eq end :else) (binary-error cur at "else outside if"))
+    instrs))
+
+;;; Sections
+
+(defmacro with-bound ((cur end) &body body)
+  "Run BODY with CUR bounded to END, then require it consumed exactly."
+  (let ((old (gensym)) (e (gensym)))
+    `(let ((,old (bin-cur-end ,cur))
+           (,e ,end))
+       (setf (bin-cur-end ,cur) ,e)
+       (multiple-value-prog1 (progn ,@body)
+         (unless (= (bin-cur-pos ,cur) ,e)
+           (binary-error ,cur (bin-cur-pos ,cur) "section size mismatch"))
+         (setf (bin-cur-end ,cur) ,old)))))
+
+(defun read-type-section (cur)
+  (in-vec cur (lambda ()
+                (let ((start (bin-cur-pos cur)))
+                  (unless (= (in-u8 cur) #x60)
+                    (binary-error cur start "malformed function type"))
+                  (let* ((params (in-vec cur (lambda () (cons nil (in-val-type cur)))))
+                         (results (in-vec cur (lambda () (in-val-type cur))))
+                         (def (make-instance 'type-def
+                                             :sig (make-instance 'func-type :params params
+                                                                            :results results))))
+                    (vector-push-extend def (rs-types *rs*))
+                    def)))))
+
+(defun read-import (cur)
+  (let* ((module (in-name cur))
+         (name (in-name cur))
+         (start (bin-cur-pos cur))
+         (kind (cdr (assoc (in-u8 cur) *kind-bytes*))))
+    (unless kind (binary-error cur start "malformed import kind"))
+    (let ((desc (ecase kind
+                  (:func (make-instance 'func :type-use (type-use-for (in-u32 cur))))
+                  (:table (let ((ref-type (in-ref-type cur)))
+                            (make-instance 'table :ref-type ref-type :limits (in-limits cur))))
+                  (:memory (make-instance 'memory :limits (in-limits cur)))
+                  (:global (let ((type (in-val-type cur)))
+                             (make-instance 'global :val-type type
+                                                    :mutable (in-mutability cur)))))))
+      (make-instance 'wasm-import :module module :name name :desc desc :kind kind))))
+
+(defun ref-func-item (cur)
+  (list (make-instance 'instruction :op :ref.func :args (list (new-idx (in-u32 cur) :func)))))
+
+(defun in-elem-kind (cur)
+  (let ((start (bin-cur-pos cur)))
+    (unless (zerop (in-u8 cur)) (binary-error cur start "malformed element kind"))))
+
+(defun read-elem (cur)
+  (let* ((start (bin-cur-pos cur))
+         (flags (in-u32 cur))
+         (mode :active) table offset ref-type items)
+    (when (> flags 7) (binary-error cur start "malformed elements segment kind"))
+    (case flags
+      ((0 4) (setf table (new-idx 0 :table) offset (in-expr cur)))
+      ((2 6) (setf table (new-idx (in-u32 cur) :table) offset (in-expr cur)))
+      ((1 5) (setf mode :passive))
+      ((3 7) (setf mode :declarative)))
+    (if (< flags 4)
+        (progn (unless (= flags 0) (in-elem-kind cur))
+               (setf ref-type (make-val-type :funcref)
+                     items (in-vec cur (lambda () (ref-func-item cur)))))
+        (setf ref-type (if (= flags 4) (make-val-type :funcref) (in-ref-type cur))
+              items (in-vec cur (lambda () (in-expr cur)))))
+    (make-instance 'element-segment :mode mode :table table :offset offset
+                                    :ref-type ref-type :items items)))
+
+(defun read-data (cur)
+  (let* ((start (bin-cur-pos cur))
+         (flags (in-u32 cur)))
+    (multiple-value-bind (mode memory offset)
+        (case flags
+          (0 (values :active (new-idx 0 :memory) (in-expr cur)))
+          (1 (values :passive nil nil))
+          (2 (let ((memory (new-idx (in-u32 cur) :memory)))
+               (values :active memory (in-expr cur))))
+          (t (binary-error cur start "malformed data segment kind")))
+      (make-instance 'data-segment :mode mode :memory memory :offset offset
+                                   :bytes (in-octets cur (in-u32 cur))))))
+
+(defun read-locals (cur)
+  (let* ((total 0)
+         (runs (in-vec cur (lambda ()
+                             (let* ((at (bin-cur-pos cur))
+                                    (n (in-u32 cur)))
+                               (incf total n)
+                               (when (> total #xFFFFFFFF)
+                                 (binary-error cur at "too many locals"))
+                               (cons n (in-val-type cur)))))))
+    (loop for (n . type) in runs
+          nconc (loop repeat n collect (cons nil type)))))
+
+(defun read-code (cur funcs)
+  "Fill the bodies of the defined FUNCS from the code section."
+  (let ((count (in-u32 cur)))
+    (unless (= count (length funcs))
+      (binary-error cur (bin-cur-pos cur) "function and code section have inconsistent lengths"))
+    (dolist (func funcs)
+      (let* ((size (in-u32 cur))
+             (end (+ (bin-cur-pos cur) size)))
+        (when (> end (bin-cur-end cur))
+          (binary-error cur (bin-cur-pos cur) "section size mismatch"))
+        (with-bound (cur end)
+          (let ((*labelled* '()))
+            (setf (slot-value func 'locals) (read-locals cur)
+                  (slot-value func 'body) (in-expr cur func))
+            (setf (gethash func (rs-labelled *rs*)) (nreverse *labelled*))))))))
+
+(defun read-section-fields (cur keyword)
+  "Decode standard section KEYWORD; the fields it adds in field order."
+  (ecase keyword
+    (:type (read-type-section cur))
+    (:import (setf (rs-imports *rs*) (in-vec cur (lambda () (read-import cur)))))
+    (:func (setf (rs-funcs *rs*)
+                 (in-vec cur (lambda ()
+                               (make-instance 'func :type-use (type-use-for (in-u32 cur)))))))
+    (:table (setf (rs-tables *rs*)
+                  (in-vec cur (lambda ()
+                                (let ((ref-type (in-ref-type cur)))
+                                  (make-instance 'table :ref-type ref-type
+                                                        :limits (in-limits cur)))))))
+    (:memory (setf (rs-memories *rs*)
+                   (in-vec cur (lambda () (make-instance 'memory :limits (in-limits cur))))))
+    (:global (setf (rs-globals *rs*)
+                   (in-vec cur (lambda ()
+                                 (let* ((type (in-val-type cur))
+                                        (mutable (in-mutability cur)))
+                                   (make-instance 'global :val-type type :mutable mutable
+                                                          :init (in-expr cur)))))))
+    (:export (setf (rs-exports *rs*)
+                   (in-vec cur (lambda ()
+                                 (let* ((name (in-name cur))
+                                        (at (bin-cur-pos cur))
+                                        (kind (cdr (assoc (in-u8 cur) *kind-bytes*))))
+                                   (unless kind (binary-error cur at "malformed export kind"))
+                                   (make-instance 'wasm-export :name name :kind kind
+                                                               :index (new-idx (in-u32 cur) kind)))))))
+    (:start (setf (rs-start *rs*) (make-instance 'start :func (new-idx (in-u32 cur) :func)))
+     (list (rs-start *rs*)))
+    (:elem (setf (rs-elems *rs*) (in-vec cur (lambda () (read-elem cur)))))
+    (:datacount (setf (rs-data-count *rs*) (in-u32 cur))
+     '())
+    (:code (read-code cur (rs-funcs *rs*))
+     '())
+    (:data (setf (rs-datas *rs*) (in-vec cur (lambda () (read-data cur)))))))
+
+(defun read-custom-section (cur end)
+  (with-bound (cur end)
+    (let* ((name (in-name cur))
+           (content-start (bin-cur-pos cur))
+           (bytes (in-octets cur (- end content-start))))
+      (push (list :custom (make-instance 'custom-section :name name :bytes bytes)
+                  content-start end)
+            (rs-items *rs*)))))
+
+(defun read-sections (cur)
+  (let ((last-rank -1)
+        (code-seen nil)
+        (input-end (length (bin-cur-octets cur))))
+    (loop until (at-end-p cur)
+          do (let* ((start (bin-cur-pos cur))
+                    (id (in-u8 cur))
+                    (keyword (and (< id (length *section-ids*)) (aref *section-ids* id))))
+               (unless keyword (binary-error cur start "malformed section id"))
+               (let* ((size (in-u32 cur))
+                      (end (+ (bin-cur-pos cur) size)))
+                 (when (> end input-end)
+                   (binary-error cur start "section size mismatch: unexpected end"))
+                 (if (eq keyword :custom)
+                     (read-custom-section cur end)
+                     (let ((rank (position keyword *section-slots*)))
+                       (unless (> rank last-rank)
+                         (binary-error cur start "unexpected content after last section"))
+                       (setf last-rank rank)
+                       (when (eq keyword :code) (setf code-seen t))
+                       (let ((fields (with-bound (cur end) (read-section-fields cur keyword))))
+                         (push (list :section keyword fields) (rs-items *rs*))))))))
+    (when (and (rs-funcs *rs*) (not code-seen))
+      (binary-error cur input-end "function and code section have inconsistent lengths"))
+    (let ((count (rs-data-count *rs*)))
+      (when (and count (/= count (length (rs-datas *rs*))))
+        (binary-error cur input-end "data count and data section have inconsistent lengths"))
+      (when (and (null count) (rs-data-count-use *rs*))
+        (binary-error cur (rs-data-count-use *rs*) "data count section required")))))
+
+;;; Custom placement
+
+(defun present-section-p (keyword fields)
+  "True when the writer would write section KEYWORD of the module read."
+  (case keyword
+    (:start t)
+    (:datacount (and (rs-data-count-use *rs*) t))
+    (:code (and (rs-funcs *rs*) t))
+    (t (and fields t))))
+
+(defun assign-placements (items)
+  "Set the placement of every custom of ITEMS (input order)."
+  (let ((previous nil))
+    (loop for (item . rest) on items
+          do (ecase (first item)
+               (:section (when (present-section-p (second item) (third item))
+                           (setf previous (second item))))
+               (:custom
+                (let ((follows (some (lambda (later)
+                                       (and (eq (first later) :section)
+                                            (present-section-p (second later) (third later))))
+                                     rest)))
+                  (setf (slot-value (second item) 'placement)
+                        (cond ((not follows) nil)
+                              (previous (list :after previous))
+                              (t (list :before :type))))))))))
+
+;;; Index spaces of the module read
+
+(defun space-vector (kind defined)
+  (coerce (append (loop for i in (rs-imports *rs*)
+                        when (eq (import-kind i) kind) collect (import-desc i))
+                  defined)
+          'vector))
+
+(defun nth-or-nil (index vector)
+  (and (< index (length vector)) (aref vector index)))
+
+;;; The name section
+
+(defun in-name-map (cur)
+  (let ((last -1))
+    (in-vec cur (lambda ()
+                  (let* ((at (bin-cur-pos cur))
+                         (index (in-u32 cur)))
+                    (unless (> index last) (binary-error cur at "name map indices not increasing"))
+                    (setf last index)
+                    (cons index (in-name cur)))))))
+
+(defun in-indirect-map (cur)
+  (let ((last -1))
+    (in-vec cur (lambda ()
+                  (let* ((at (bin-cur-pos cur))
+                         (index (in-u32 cur)))
+                    (unless (> index last) (binary-error cur at "name map indices not increasing"))
+                    (setf last index)
+                    (cons index (in-name-map cur)))))))
+
+(defun decode-name-section (cur end)
+  "Subsection id -> decoded content, for the known subsections."
+  (let ((table (make-hash-table))
+        (last -1))
+    (with-bound (cur end)
+      (loop until (at-end-p cur)
+            do (let* ((at (bin-cur-pos cur))
+                      (id (in-u8 cur))
+                      (size (in-u32 cur))
+                      (sub-end (+ (bin-cur-pos cur) size)))
+                 (when (> sub-end end)
+                   (binary-error cur at "name subsection runs past the section"))
+                 (cond ((member id '(0 1 2 3 4 5 6 7 8 9 12))
+                        (unless (> id last)
+                          (binary-error cur at "name subsection ~D out of order or repeated" id))
+                        (setf last id)
+                        (with-bound (cur sub-end)
+                          (setf (gethash id table)
+                                (case id
+                                  (0 (in-name cur))
+                                  ((2 3 12) (in-indirect-map cur))
+                                  (t (in-name-map cur))))))
+                       (t (setf (bin-cur-pos cur) sub-end))))))
+    table))
+
+(defun set-cell-names (cells map)
+  (loop for (i . name) in map
+        for cell = (nth i cells)
+        when cell do (setf (car cell) name)))
+
+(defun apply-names (table)
+  (let ((funcs (space-vector :func (rs-funcs *rs*)))
+        (types (rs-types *rs*))
+        (spaces (list (cons 5 (space-vector :table (rs-tables *rs*)))
+                      (cons 6 (space-vector :memory (rs-memories *rs*)))
+                      (cons 7 (space-vector :global (rs-globals *rs*)))
+                      (cons 8 (coerce (rs-elems *rs*) 'vector))
+                      (cons 9 (coerce (rs-datas *rs*) 'vector)))))
+    (flet ((set-names (id vector)
+             (loop for (index . name) in (gethash id table)
+                   for node = (nth-or-nil index vector)
+                   when node do (setf (slot-value node 'name) name))))
+      (setf (rs-module-name *rs*) (gethash 0 table))
+      (set-names 1 funcs)
+      (set-names 4 types)
+      (loop for (id . vector) in spaces do (set-names id vector))
+      (loop for (fi . map) in (gethash 2 table)
+            for func = (nth-or-nil fi funcs)
+            when func
+              do (set-cell-names (append (type-use-params (func-type-use func))
+                                         (func-locals func))
+                                 map))
+      (loop for (fi . map) in (gethash 3 table)
+            for func = (nth-or-nil fi funcs)
+            for blocks = (and func (coerce (gethash func (rs-labelled *rs*)) 'vector))
+            when blocks
+              do (loop for (li . name) in map
+                       for insn = (nth-or-nil li blocks)
+                       when insn do (setf (slot-value insn 'label) name)))
+      (loop for (ti . map) in (gethash 12 table)
+            for def = (nth-or-nil ti types)
+            when def
+              do (set-cell-names (func-type-params (type-def-type def)) map)))))
+
+(defun fill-idx-names ()
+  (let ((funcs (space-vector :func (rs-funcs *rs*)))
+        (spaces (list (cons :table (space-vector :table (rs-tables *rs*)))
+                      (cons :memory (space-vector :memory (rs-memories *rs*)))
+                      (cons :global (space-vector :global (rs-globals *rs*)))
+                      (cons :elem (coerce (rs-elems *rs*) 'vector))
+                      (cons :data (coerce (rs-datas *rs*) 'vector))
+                      (cons :type (rs-types *rs*)))))
+    (loop for (idx space aux) in (rs-fixups *rs*)
+          for value = (idx-value idx)
+          do (setf (slot-value idx 'name)
+                   (case space
+                     (:func (let ((f (nth-or-nil value funcs))) (and f (func-name f))))
+                     (:label (and (typep aux 'instruction) (instruction-label aux)))
+                     (:local (let ((cell (and aux (nth value (append (type-use-params (func-type-use aux))
+                                                                     (func-locals aux))))))
+                               (and cell (car cell))))
+                     (t (let ((node (nth-or-nil value (cdr (assoc space spaces)))))
+                          (and node (node-name node)))))))))
+
+;;; The comments section
+
+(defun preorder-nth (instrs n)
+  (let ((i -1))
+    (labels ((walk (list)
+               (dolist (insn list)
+                 (when (= (incf i) n) (return-from preorder-nth insn))
+                 (walk (instruction-body insn))
+                 (walk (instruction-else insn)))))
+      (walk instrs)
+      nil)))
+
+(defun comment-section-nodes (section customs)
+  (ecase section
+    (:custom customs)
+    (:type (coerce (rs-types *rs*) 'list))
+    (:import (rs-imports *rs*))
+    (:func (rs-funcs *rs*))
+    (:table (rs-tables *rs*))
+    (:memory (rs-memories *rs*))
+    (:global (rs-globals *rs*))
+    (:export (rs-exports *rs*))
+    (:start (and (rs-start *rs*) (list (rs-start *rs*))))
+    (:elem (rs-elems *rs*))
+    (:data (rs-datas *rs*))))
+
+(defun comment-expr (cur section field)
+  "The instruction list the expr byte names for FIELD of SECTION, or :NONE."
+  (let ((expr (in-u8 cur)))
+    (case expr
+      (0 (if (eq section :func) (func-body field) :none))
+      (1 (if (eq section :global) (global-init field) :none))
+      (2 (if (eq section :elem) (elem-offset field) :none))
+      (3 (if (eq section :elem)
+             (let ((k (in-u32 cur)))
+               (if (< k (length (elem-items field))) (nth k (elem-items field)) :none))
+             :none))
+      (4 (if (eq section :data) (data-offset field) :none))
+      (t :none))))
+
+(defun comment-target (cur module customs)
+  (let ((at (bin-cur-pos cur))
+        (tag (in-u8 cur)))
+    (case tag
+      (0 module)
+      ((1 2)
+       (let* ((section (car (rassoc (in-u8 cur) *comment-section-bytes*)))
+              (index (progn (unless section (binary-error cur at "unknown section"))
+                            (in-u32 cur)))
+              (field (nth index (comment-section-nodes section customs))))
+         (unless field (binary-error cur at "comment target with no node"))
+         (if (= tag 1)
+             field
+             (let* ((instrs (comment-expr cur section field))
+                    (insn (if (eq instrs :none)
+                              (binary-error cur at "expression does not belong to the section")
+                              (preorder-nth instrs (in-u32 cur)))))
+               (unless insn (binary-error cur at "comment target with no node"))
+               insn))))
+      (t (binary-error cur at "unknown comment target")))))
+
+(defun in-comment (cur)
+  (let* ((at (bin-cur-pos cur))
+         (kind (case (in-u8 cur) (0 :line) (1 :block))))
+    (unless kind (binary-error cur at "unknown comment kind"))
+    (make-comment kind (in-name cur))))
+
+(defun decode-comments-section (cur end module customs)
+  "((node slot comments) ...) of the comments section, every target resolved."
+  (let ((seen '())
+        (out '()))
+    (with-bound (cur end)
+      (let ((at (bin-cur-pos cur)))
+        (unless (= 1 (in-u32 cur))
+          (binary-error cur at "unknown comments section version")))
+      (loop repeat (in-u32 cur)
+            do (let* ((at (bin-cur-pos cur))
+                      (node (comment-target cur module customs))
+                      (slot (in-u8 cur)))
+                 (unless (or (< slot 2)
+                             (and (= slot 2) (typep node 'instruction)
+                                  (eq :if (instruction-op node))))
+                   (binary-error cur at "bad comment slot ~D" slot))
+                 (when (member (cons node slot) seen :test #'equal)
+                   (binary-error cur at "repeated comment target"))
+                 (push (cons node slot) seen)
+                 (push (list node slot (in-vec cur (lambda () (in-comment cur)))) out))))
+    (nreverse out)))
+
+(defun apply-comments (entries)
+  (loop for (node slot comments) in entries
+        do (setf (slot-value node (ecase slot
+                                    (0 'comments)
+                                    (1 'trailing-comments)
+                                    (2 'else-trailing-comments)))
+                 comments)))
+
+;;; Entry points
+
+(defun custom-item-named (name customs)
+  (find name customs :key (lambda (item) (custom-name (second item))) :test #'string=))
+
+(defun read-header (cur octets)
+  (when (or (< (length octets) 4) (mismatch octets #(0 97 115 109) :end1 4))
+    (binary-error cur 0 "magic header not detected"))
+  (when (or (< (length octets) 8) (mismatch octets #(1 0 0 0) :start1 4 :end1 8))
+    (binary-error cur 4 "unknown binary version"))
+  (setf (bin-cur-pos cur) 8))
+
+(defun read-wasm (source &key (names t) (comments t))
+  "Read SOURCE (an octet vector, a binary input stream read to its end, or a
+pathname) as a WebAssembly 2.0 binary module. NAMES applies the name section,
+COMMENTS the cl-stack.comments section; otherwise they stay custom-section fields."
+  (let* ((octets (source-octets source))
+         (cur (make-bin-cur octets 0 (length octets)))
+         (*rs* (make-rstate :cur cur))
+         (*custom-section-name* nil))
+    (read-header cur octets)
+    (read-sections cur)
+    (let* ((items (reverse (rs-items *rs*)))
+           (customs (remove :section items :key #'first))
+           (removed '()))
+      (assign-placements items)
+      (let ((item (and names (custom-item-named "name" customs))))
+        (when item
+          (restart-case
+              (let ((table (let ((*custom-section-name* "name"))
+                             (setf (bin-cur-pos cur) (third item))
+                             (decode-name-section cur (fourth item)))))
+                (apply-names table)
+                (push (second item) removed))
+            (skip-section ()
+              :report "Keep the name section as a plain custom section."
+              nil))))
+      (fill-idx-names)
+      (let ((item (and comments (custom-item-named "cl-stack.comments" customs)))
+            (module (make-instance
+                     'wasm-module
+                     :name (rs-module-name *rs*)
+                     :fields (loop for entry in items
+                                   append (ecase (first entry)
+                                            (:section (copy-list (third entry)))
+                                            (:custom (unless (member (second entry) removed)
+                                                       (list (second entry)))))))))
+        (when item
+          (restart-case
+              (let ((entries (let ((*custom-section-name* "cl-stack.comments"))
+                               (setf (bin-cur-pos cur) (third item))
+                               (decode-comments-section
+                                cur (fourth item) module
+                                (loop for c in customs
+                                      unless (eq c item) collect (second c))))))
+                (apply-comments entries)
+                (setf (slot-value module 'fields)
+                      (remove (second item) (module-fields module))))
+            (skip-section ()
+              :report "Keep the comments section as a plain custom section."
+              nil)))
+        module))))
+
+(defun module-binary-form (module &key (names t) (comments t))
+  "A fresh module: what MODULE reads back as after WRITE-WASM with the same NAMES
+and COMMENTS. MODULE is not modified."
+  (read-wasm (write-wasm module :names names :comments comments)
+             :names names :comments comments))
