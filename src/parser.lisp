@@ -986,22 +986,38 @@ Values: fields, references (source order) and type-use entries."
                             :test #'equal))))
           (t (and entry (gethash (ref-name ref) (cdr entry)))))))
 
+(defun index-name (space index spaces func)
+  "The name the entry at INDEX of SPACE was defined with, or NIL."
+  (case space
+    (:label nil)
+    (:local (and func
+                 (car (nth index (append (type-use-params (func-type-use func))
+                                         (func-locals func))))))
+    (t (let ((entry (gethash space spaces)))
+         (and entry (< index (length (car entry)))
+              (node-name (aref (car entry) index)))))))
+
 (defun resolve-ref (ref spaces)
-  (setf (slot-value (ref-idx ref) 'value)
-        (or (lookup-ref ref spaces)
-            (multiple-value-bind (line column) (position-of (ref-where ref))
-              (restart-case
-                  (error 'wat-unknown-identifier
-                         :line line :column column :name (ref-name ref) :space (ref-space ref)
-                         :message (format nil "unknown ~(~A~) $~A" (ref-space ref) (ref-name ref)))
-                (use-value (index)
-                  :report "Use an integer index for this identifier."
-                  :interactive (lambda ()
-                                 (format *query-io* "Index: ")
-                                 (finish-output *query-io*)
-                                 (list (parse-integer (read-line *query-io*))))
-                  (check-type index (integer 0))
-                  index))))))
+  (let ((idx (ref-idx ref)))
+    (setf (slot-value idx 'value)
+          (or (lookup-ref ref spaces)
+              (multiple-value-bind (line column) (position-of (ref-where ref))
+                (restart-case
+                    (error 'wat-unknown-identifier
+                           :line line :column column :name (ref-name ref) :space (ref-space ref)
+                           :message (format nil "unknown ~(~A~) $~A" (ref-space ref) (ref-name ref)))
+                  (use-value (index)
+                    :report "Use an integer index for this identifier."
+                    :interactive (lambda ()
+                                   (format *query-io* "Index: ")
+                                   (finish-output *query-io*)
+                                   (list (parse-integer (read-line *query-io*))))
+                    (check-type index (integer 0))
+                    ;; The unknown name would not read back: take the name of
+                    ;; the entry INDEX points at, or none (printed as a number).
+                    (setf (slot-value idx 'name)
+                          (index-name (ref-space ref) index spaces (ref-func ref)))
+                    index)))))))
 
 (defun same-val-types-p (a b)
   (and (= (length a) (length b)) (every #'model-equal a b)))

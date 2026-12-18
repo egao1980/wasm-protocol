@@ -81,4 +81,27 @@
          (arg (first (instruction-args (first (func-body (first (module-funcs mod))))))))
     (ok offered)
     (ok (= 5 (idx-value arg)))
-    (ok (equal "nope" (idx-name arg)))))
+    (ok (null (idx-name arg)) "no entry at 5: the unknown name is dropped")))
+
+(deftest use-value-output-reads-back
+  (flet ((recover (text index)
+           (handler-bind ((wat-unknown-identifier
+                            (lambda (c) (use-value index c))))
+             (read-wat text))))
+    (testing "a func index takes that func's name"
+      (let* ((mod (recover "(module
+  (func $add (param i32 i32) (result i32) (i32.add (local.get 0) (local.get 1)))
+  (func $main (result i32) (call $ad (i32.const 2) (i32.const 3))))" 0))
+             (text (write-wat mod)))
+        (ok (search "call $add" text))
+        (ok (wasm-equal mod (read-wat text)))))
+    (testing "a local index takes that local's name"
+      (let* ((mod (recover "(module (func (param $x i32) (result i32) (local.get $y)))" 0))
+             (text (write-wat mod)))
+        (ok (search "local.get $x" text))
+        (ok (wasm-equal mod (read-wat text)))))
+    (testing "an unnamed entry prints the number"
+      (let* ((mod (recover "(module (func) (func call $nope))" 0))
+             (text (write-wat mod)))
+        (ok (not (search "$nope" text)))
+        (ok (wasm-equal mod (read-wat text)))))))

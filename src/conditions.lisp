@@ -19,7 +19,7 @@ offending token."))
   ((name :initarg :name :initform nil :reader wat-unknown-identifier-name)
    (space :initarg :space :initform nil :reader wat-unknown-identifier-space))
   (:documentation "An $id that names nothing in its index space. The USE-VALUE
-restart resolves it to an integer index, keeping the name."))
+restart resolves it to an integer index; the reference takes the name of the entry at that index, or none, so printed text reads back."))
 
 (defun skip-field (&optional condition)
   "Invoke the SKIP-FIELD restart for CONDITION: drop the module field being read
