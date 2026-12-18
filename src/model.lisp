@@ -1,0 +1,270 @@
+(in-package #:wasm-protocol)
+
+;;; Every model class records the slots WASM-EQUAL compares, through an APPEND
+;;; method combination, so no MOP is needed.
+
+(defgeneric node-slots (object)
+  (:method-combination append :most-specific-last)
+  (:documentation "Slot names of OBJECT that take part in WASM-EQUAL."))
+
+(defclass model-object () ()
+  (:documentation "Base of every wasm-protocol model class."))
+
+(defmethod node-slots append ((object model-object)) '())
+
+(defmacro define-node (name supers slots &optional documentation)
+  "Define model class NAME. Each slot spec is (SLOT READER &optional INITFORM);
+the initarg is the keyword named like SLOT."
+  `(progn
+     (defclass ,name ,supers
+       ,(loop for (slot reader initform) in slots
+              collect `(,slot :initarg ,(intern (symbol-name slot) :keyword)
+                              :reader ,reader :initform ,initform))
+       ,@(when documentation `((:documentation ,documentation))))
+     (defmethod node-slots append ((object ,name)) ',(mapcar #'first slots))
+     ',name))
+
+(define-node wasm-node (model-object)
+  ((comments node-comments)
+   (trailing-comments node-trailing-comments))
+  "A field, an instruction or a module: carries leading and trailing comments.")
+
+(define-node comment (model-object)
+  ((kind comment-kind :line)
+   (text comment-text ""))
+  "A source comment: KIND :line or :block, TEXT verbatim between the delimiters.")
+
+(defun make-comment (kind text)
+  "A comment of KIND (:line or :block) with TEXT."
+  (check-type kind (member :line :block))
+  (check-type text string)
+  (make-instance 'comment :kind kind :text text))
+
+(define-node idx (model-object)
+  ((value idx-value)
+   (name idx-name))
+  "A reference: the resolved index and the name it was written with (or NIL).")
+
+(defun make-idx (value &key name)
+  "An index reference to VALUE, written as $NAME when NAME is given."
+  (make-instance 'idx :value value :name name))
+
+(define-node val-type (model-object) ()
+  "Abstract value type.")
+
+(define-node num-type (val-type)
+  ((kind num-type-kind))
+  "A number type: KIND is :i32, :i64, :f32 or :f64.")
+
+(define-node ref-type (val-type)
+  ((nullable ref-type-nullable t)
+   (heap-type ref-type-heap-type))
+  "A reference type: NULLABLE flag and HEAP-TYPE (:func or :extern).")
+
+(defun make-val-type (designator)
+  "The value type named by DESIGNATOR: :i32 :i64 :f32 :f64 :funcref :externref."
+  (ecase designator
+    ((:i32 :i64 :f32 :f64) (make-instance 'num-type :kind designator))
+    (:funcref (make-instance 'ref-type :nullable t :heap-type :func))
+    (:externref (make-instance 'ref-type :nullable t :heap-type :extern))))
+
+(define-node limits (model-object)
+  ((minimum limits-min 0)
+   (maximum limits-max)
+   (address-type limits-address-type :i32))
+  "Table or memory limits.")
+
+(define-node func-type (model-object)
+  ((params func-type-params)
+   (results func-type-results))
+  "A function type: PARAMS a list of (name . val-type), RESULTS a list of val-types.")
+
+(define-node type-use (model-object)
+  ((index type-use-index)
+   (params type-use-params)
+   (results type-use-results))
+  "A type use: an optional (type x) INDEX plus params and results.")
+
+(define-node memarg (model-object)
+  ((offset memarg-offset 0)
+   (align memarg-align)
+   (memory memarg-memory))
+  "Memory immediate: OFFSET, ALIGN in bytes, MEMORY an idx.")
+
+;;; Module and fields
+
+(define-node wasm-module (wasm-node)
+  ((name module-name)
+   (fields module-fields))
+  "A module: optional NAME and its FIELDS in source order.")
+
+(define-node type-def (wasm-node)
+  ((name type-def-name)
+   (sig type-def-type)
+   (final type-def-final t)
+   (supertypes type-def-supertypes))
+  "A type definition.")
+
+(define-node func (wasm-node)
+  ((name func-name)
+   (type-use func-type-use)
+   (locals func-locals)
+   (body func-body))
+  "A function (or an imported function's description, with no body).")
+
+(define-node table (wasm-node)
+  ((name table-name)
+   (limits table-limits)
+   (ref-type table-ref-type))
+  "A table.")
+
+(define-node memory (wasm-node)
+  ((name memory-name)
+   (limits memory-limits))
+  "A memory.")
+
+(define-node global (wasm-node)
+  ((name global-name)
+   (val-type global-val-type)
+   (mutable global-mutable)
+   (init global-init))
+  "A global; INIT is a list of instructions (NIL for an import).")
+
+(define-node wasm-import (wasm-node)
+  ((module import-module)
+   (name import-name)
+   (desc import-desc)
+   (kind import-kind))
+  "An import of DESC (func, table, memory or global) named MODULE NAME.")
+
+(define-node wasm-export (wasm-node)
+  ((name export-name)
+   (kind export-kind)
+   (index export-index))
+  "An export.")
+
+(define-node start (wasm-node)
+  ((func start-func))
+  "The start function.")
+
+(define-node element-segment (wasm-node)
+  ((name elem-name)
+   (mode elem-mode :passive)
+   (table elem-table)
+   (offset elem-offset)
+   (ref-type elem-ref-type)
+   (items elem-items))
+  "An element segment; ITEMS is a list of instruction lists.")
+
+(define-node data-segment (wasm-node)
+  ((name data-name)
+   (mode data-mode :passive)
+   (memory data-memory)
+   (offset data-offset)
+   (bytes data-bytes))
+  "A data segment; BYTES is an octet vector.")
+
+(define-node custom-section (wasm-node)
+  ((name custom-name)
+   (bytes custom-bytes)
+   (placement custom-placement))
+  "A custom section from (@custom ...).")
+
+(define-node instruction (wasm-node)
+  ((op instruction-op)
+   (args instruction-args)
+   (label instruction-label)
+   (block-type instruction-block-type)
+   (body instruction-body)
+   (else instruction-else)
+   (else-trailing-comments instruction-else-trailing-comments))
+  "An instruction. Block, loop and if carry LABEL, BLOCK-TYPE, BODY and ELSE.")
+
+;;; .wast scripts
+
+(define-node wast-command (model-object)
+  ((kind wast-command-kind)
+   (line wast-command-line)
+   (module wast-command-module)
+   (module-form wast-command-module-form)
+   (module-source wast-command-module-source)
+   (module-name wast-command-module-name)
+   (name wast-command-name)
+   (action wast-command-action)
+   (expected wast-command-expected)
+   (message wast-command-message))
+  "One command of a .wast script.")
+
+(define-node wast-action (model-object)
+  ((kind wast-action-kind)
+   (module wast-action-module)
+   (name wast-action-name)
+   (args wast-action-args))
+  "An invoke or get action of a .wast script.")
+
+;;; Filtered module readers, in field order
+
+(defun fields-of-type (module type)
+  (remove-if-not (lambda (field) (typep field type)) (module-fields module)))
+
+(defun module-types (module) (fields-of-type module 'type-def))
+(defun module-imports (module) (fields-of-type module 'wasm-import))
+(defun module-funcs (module) (fields-of-type module 'func))
+(defun module-tables (module) (fields-of-type module 'table))
+(defun module-memories (module) (fields-of-type module 'memory))
+(defun module-globals (module) (fields-of-type module 'global))
+(defun module-exports (module) (fields-of-type module 'wasm-export))
+(defun module-elems (module) (fields-of-type module 'element-segment))
+(defun module-datas (module) (fields-of-type module 'data-segment))
+(defun module-customs (module) (fields-of-type module 'custom-section))
+
+(defun module-start (module)
+  "The module's first START field, or NIL."
+  (find-if (lambda (field) (typep field 'start)) (module-fields module)))
+
+;;; Equality
+
+(defgeneric wasm-equal (a b)
+  (:documentation "True when A and B are the same model: classes and all slots,
+recursively, names and comments included."))
+
+(defmethod wasm-equal (a b)
+  (model-equal a b))
+
+(defun model-equal (a b)
+  (cond ((eq a b) t)
+        ((typep a 'model-object)
+         (and (typep b 'model-object)
+              (eq (class-of a) (class-of b))
+              (every (lambda (slot)
+                       (model-equal (slot-value a slot) (slot-value b slot)))
+                     (node-slots a))))
+        ((consp a)
+         (and (consp b)
+              (loop
+                (unless (model-equal (car a) (car b)) (return nil))
+                (setf a (cdr a) b (cdr b))
+                (unless (and (consp a) (consp b))
+                  (return (model-equal a b))))))
+        ((stringp a) (and (stringp b) (string= a b)))
+        ((vectorp a) (and (vectorp b) (equalp a b)))
+        (t (eql a b))))
+
+(defmethod print-object ((object model-object) stream)
+  (print-unreadable-object (object stream :type t :identity t)))
+
+(defmethod print-object ((object idx) stream)
+  (print-unreadable-object (object stream :type t)
+    (format stream "~A~@[ $~A~]" (idx-value object) (idx-name object))))
+
+(defmethod print-object ((object comment) stream)
+  (print-unreadable-object (object stream :type t)
+    (format stream "~S ~S" (comment-kind object) (comment-text object))))
+
+(defmethod print-object ((object func) stream)
+  (print-unreadable-object (object stream :type t)
+    (format stream "~:[~;$~:*~A~]" (func-name object))))
+
+(defmethod print-object ((object instruction) stream)
+  (print-unreadable-object (object stream :type t)
+    (format stream "~(~A~)" (instruction-op object))))

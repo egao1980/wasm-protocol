@@ -1,0 +1,129 @@
+(in-package #:wasm-protocol/tests)
+
+(deftest folded-equals-flat
+  (ok (same-p "(module (func (result i32) (i32.add (i32.const 1) (i32.const 2))))"
+              "(module (func (result i32) i32.const 1 i32.const 2 i32.add))"))
+  (ok (equal '(:i32.const :i32.const :i32.add)
+             (body-ops "(module (func (result i32) (i32.add (i32.const 1) (i32.const 2))))")))
+  (ok (same-p "(module (func (if (i32.const 1) (then nop) (else unreachable))))"
+              "(module (func i32.const 1 if nop else unreachable end))"))
+  (ok (same-p "(module (func (block $l (br $l))))"
+              "(module (func block $l br $l end $l))"))
+  (ok (same-p "(module (func (loop $l (br $l))))"
+              "(module (func loop $l br $l end))"))
+  (ok (same-p "(module (func (if $l (i32.const 1) (then))))"
+              "(module (func i32.const 1 if $l end $l))"))
+  (ok (not (same-p "(module (func (block nop)))" "(module (func (block unreachable)))"))))
+
+(deftest module-wrapper-optional
+  (ok (same-p "(func) (memory 1)" "(module (func) (memory 1))"))
+  (ok (= 2 (length (module-funcs (m "(func) (func)"))))))
+
+(deftest inline-exports
+  (ok (same-p "(module (func (export `a`) (export `b`)))"
+              "(module (func) (export `a` (func 0)) (export `b` (func 0)))"))
+  (ok (same-p "(module (global (export `g`) i32 (i32.const 0)))"
+              "(module (global i32 (i32.const 0)) (export `g` (global 0)))"))
+  (ok (same-p "(module (memory (export `m`) 1))"
+              "(module (memory 1) (export `m` (memory 0)))"))
+  (ok (same-p "(module (table (export `t`) 1 funcref))"
+              "(module (table 1 funcref) (export `t` (table 0)))")))
+
+(deftest inline-imports
+  (ok (same-p "(module (func $f (import `m` `n`) (param i32)))"
+              "(module (import `m` `n` (func $f (param i32))))"))
+  (ok (same-p "(module (global (import `m` `g`) (mut i32)))"
+              "(module (import `m` `g` (global (mut i32))))"))
+  (ok (same-p "(module (memory (import `m` `mem`) 1 2))"
+              "(module (import `m` `mem` (memory 1 2)))"))
+  (ok (same-p "(module (table (import `m` `t`) 1 externref))"
+              "(module (import `m` `t` (table 1 externref)))"))
+  (ok (same-p "(module (func (export `e`) (import `m` `n`)))"
+              "(module (import `m` `n` (func)) (export `e` (func 0)))"))
+  (let ((imp (first (module-imports (m "(module (func $f (import `m` `n`) (param i32)))")))))
+    (ok (eq :func (import-kind imp)))
+    (ok (typep (import-desc imp) 'func))
+    (ok (equal "f" (func-name (import-desc imp))))
+    (ok (null (func-body (import-desc imp))))))
+
+(deftest type-uses
+  (ok (same-p "(module (type $t (func (param i32) (result i32))) (func (type $t) local.get 0))"
+              "(module (type $t (func (param i32) (result i32))) (func (type $t) (param i32) (result i32) local.get 0))"))
+  (let* ((f (first-func "(module (type $t (func (param i32) (result i32))) (func (type $t) local.get 0))"))
+         (use (func-type-use f)))
+    (ok (= 0 (idx-value (type-use-index use))))
+    (ok (equal "t" (idx-name (type-use-index use))))
+    (ok (= 1 (length (type-use-params use))))
+    (ok (vt= (cdr (first (type-use-params use))) :i32))
+    (ok (vt= (first (type-use-results use)) :i32)))
+  (let ((use (func-type-use (first-func "(module (type $t (func (param i32))) (func (type $t) (param $p i32) local.get $p))"))))
+    (ok (equal "p" (car (first (type-use-params use)))) "inline param names kept"))
+  (ok (same-p "(module (func (param i32 i64)))" "(module (func (param i32) (param i64)))"))
+  (ok (same-p "(module (func (result i32 i64) unreachable))" "(module (func (result i32) (result i64) unreachable))"))
+  (ok (same-p "(module (func (local i32 i64)))" "(module (func (local i32) (local i64)))"))
+  (ok (null (type-use-index (func-type-use (first-func "(module (type (func (param i32))) (func (param i32)))"))))
+      "no implicit type index")
+  (ok (null (module-types (m "(module (func (param i32)) (func (param f32)))")))
+      "no type definitions added"))
+
+(deftest block-types
+  (let* ((body (func-body (first-func "(module (type $t (func (param i32) (result i32))) (func (param i32) (result i32) local.get 0 (block (type $t))))")))
+         (use (instruction-block-type (second body))))
+    (ok (equal "t" (idx-name (type-use-index use))))
+    (ok (= 1 (length (type-use-params use)))))
+  (let ((use (instruction-block-type (first (func-body (first-func "(module (func (block nop)))"))))))
+    (ok (null (type-use-index use)))
+    (ok (null (type-use-params use)))
+    (ok (null (type-use-results use)))))
+
+(deftest inline-data-and-elem
+  (ok (same-p "(module (memory (data `ab` `c`)))"
+              "(module (memory 1 1) (data (memory 0) (i32.const 0) `abc`))"))
+  (ok (same-p "(module (memory 1) (data (i32.const 0) `abc`))"
+              "(module (memory 1) (data (memory 0) (offset (i32.const 0)) `abc`))"))
+  (ok (same-p "(module (func $f) (table funcref (elem $f $f)))"
+              "(module (func $f) (table 2 2 funcref) (elem (table 0) (i32.const 0) func $f $f))"))
+  (ok (same-p "(module (func $f) (table 1 funcref) (elem (i32.const 0) $f))"
+              "(module (func $f) (table 1 funcref) (elem (table 0) (offset (i32.const 0)) funcref (item ref.func $f)))"))
+  (ok (same-p "(module (func $f) (table 1 funcref) (elem (i32.const 0) func $f))"
+              "(module (func $f) (table 1 funcref) (elem (i32.const 0) funcref (ref.func $f)))"))
+  (let ((mod (m "(module (memory (data `ab`)))")))
+    (ok (= 2 (length (module-fields mod))))
+    (ok (= 1 (limits-min (memory-limits (first (module-memories mod))))))
+    (ok (equalp (bytes 97 98) (data-bytes (first (module-datas mod)))))))
+
+(deftest ids-on-every-index-space
+  (let ((mod (m "(module
+      (type $t (func))
+      (global $g (mut i32) (i32.const 0))
+      (memory $mem 1)
+      (table $tab 1 funcref)
+      (func $f (type $t) (local $l i32)
+        (global.set $g (local.get $l))
+        (drop (table.get $tab (i32.const 0)))
+        (call $f)
+        (data.drop $d)
+        (elem.drop $e))
+      (elem $e func $f)
+      (data $d `x`))")))
+    (let ((body (func-body (first (module-funcs mod)))))
+      (ok (equal '("l" "g" "tab" "f" "d" "e")
+                 (loop for i in body
+                       for a = (first (instruction-args i))
+                       when (typep a 'idx) collect (idx-name a)))))
+    (ok (equal "e" (elem-name (first (module-elems mod)))))
+    (ok (equal "d" (data-name (first (module-datas mod)))))
+    (ok (equal "mem" (memory-name (first (module-memories mod)))))
+    (ok (equal "tab" (table-name (first (module-tables mod)))))
+    (ok (equal "g" (global-name (first (module-globals mod)))))
+    (ok (equal "t" (type-def-name (first (module-types mod)))))))
+
+(deftest lisp-reader-never-used
+  (ok (syntax-error-of (m "(module (func #.(error `x`)))")))
+  (ok (syntax-error-of (m "(module (func (i32.const #x10) drop))")))
+  (m "(module (func $zz_never_interned_a (export `ZZ-NEVER-INTERNED-B`) (local $zz_never_interned_c i32)))")
+  (ok (null (find-symbol "ZZ_NEVER_INTERNED_A" :keyword)))
+  (ok (null (find-symbol "zz_never_interned_a" :keyword)))
+  (ok (null (find-symbol "ZZ-NEVER-INTERNED-B" :keyword)))
+  (ok (null (find-symbol "ZZ_NEVER_INTERNED_C" :wasm-protocol)))
+  (ok (null (find-symbol "zz_never_interned_c" :wasm-protocol))))
