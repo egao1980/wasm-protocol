@@ -64,6 +64,14 @@
    #:wasm-encode-error-message
    #:write-wasm
    #:read-wasm
-   #:module-binary-form))
+   #:module-binary-form
+   ;; validation (slice 3)
+   #:validate-module #:validate-fields #:type-instructions
+   #:val-type-matches-p
+   #:wasm-validation-error
+   #:wasm-validation-error-message #:wasm-validation-error-field
+   #:wasm-validation-error-index #:wasm-validation-error-instruction
+   #:wasm-validation-error-path #:wasm-validation-error-expected
+   #:wasm-validation-error-actual))
 
 (in-package #:wasm-protocol)

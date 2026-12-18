@@ -1,45 +1,44 @@
 ---
 system: wasm-protocol
 test-system: wasm-protocol/tests
-brief: ../lane-cl-stack-wasm-bin/docs/capabilities/wasm.md
+brief: ../lane-cl-stack-wasm-valid/docs/capabilities/wasm.md
 ---
 
-# Slice 2: binary writer and reader, name and comments sections (wasm-protocol#2)
+# Slice 3: validator, typing of a bare instruction sequence (wasm-protocol#3)
 
-Implement the slice-2 section of the brief ("Slice 2: binary format, name
-section, comments section") in `wasm-protocol`, epic egao1980/cl-stack#946:
+Implement the slice-3 section of the brief ("Slice 3: validation") in
+`wasm-protocol`, epic egao1980/cl-stack#946:
 
-- `write-wasm`: the WebAssembly 2.0 core binary format (no SIMD) from the
-  model, canonical as the brief's "Writer encoding" says (minimal LEB128,
-  section order, data count rule, local runs, block types, element and data
-  flags, memarg, custom placement like the `wat` crate). Destinations: a fresh
-  octet vector, a binary output stream, a pathname.
-- The `name` section (subsections 0-9 and 12) and the `cl-stack.comments`
-  custom section with the brief's byte layout; `:names` / `:comments` on both
-  sides; kept opaque sections are written as is.
-- `read-wasm`: strict 2.0 reader (everything the spec suite's binary
-  `assert_malformed` cases reject), names and comments applied, unknown custom
-  sections kept with their placement. Sources: any octet vector, a binary
-  input stream, a pathname.
-- `module-binary-form`: the normalisations of the brief's table (field order,
-  implicit types appended per the spec text rule, type-use indices, block
-  types, idx names, custom placement); never modifies its argument.
-- Conditions `wasm-binary-error` (offset, message), `wasm-custom-section-error`
-  (name) with restart and function `skip-section`, `wasm-encode-error` (node,
-  message).
-- LEB128 is written inside wasm-protocol for now (the stack has none).
-  UTF-8 through `encoding-protocol` (already a dependency). No new
-  dependencies, no `buffer-protocol`. Must run on SBCL, CCL, ECL and ABCL:
-  float constants stay bit patterns, never host floats.
+- `validate-module`: the WebAssembly 2.0 validation algorithm (no SIMD) over
+  the model: operand and control stacks per expression, limits, constant
+  expressions, imports, elem and data segments, declared function references
+  for `ref.func`, start, unique export names, one memory. Checks in the
+  reference interpreter's order (`valid.ml`), messages in its wording, so the
+  spec suite's `assert_invalid` text is a prefix of the message.
+- `type-instructions`: types a list of instruction nodes against a module as
+  context; returns results, the params it takes from an empty stack (deepest
+  first) and whether the end is stack-polymorphic; `:results` for sequences
+  that branch to the outermost label or return.
+- `validate-fields`: new fields, or redefinitions (`:replaces` alist), checked
+  against a module without checking the rest again; a redefinition that
+  changes a type rechecks the module's fields that refer to it.
+- `val-type-matches-p`: generic function, the one place type matching happens
+  (3.0 subtyping later).
+- Condition `wasm-validation-error` (under `wasm-error`): message, field,
+  index (an `idx` with the field's name), instruction, path, expected, actual;
+  report text as the brief shows. Restart `skip-field` (the existing one) to
+  go on with the next field.
+- Per-op signatures as a data table in `ops.lisp`, not `cond` chains. No
+  state kept in the module. No new dependencies. Must run on SBCL, CCL, ECL
+  and ABCL.
 
-Done when `wasm-protocol/tests` passes: the hand-written binary cases, the
-curated fixtures in `tests/fixtures/binary/` (octet-equal to the `wat` crate
-except `normalised`, model-equal for all), every text and quote module of the
-90 spec fixtures against `tests/fixtures/reference/` and through the round
-trip (also with `:names nil :comments nil`), every non-malformed
-`(module binary …)` read, every `assert_malformed (module binary …)`
-signalling `wasm-binary-error`. Slice-1 tests keep passing.
+Done when `wasm-protocol/tests` passes: the hand-written cases in
+`tests/validate.lisp`, and `tests/validate-spec.lisp` over the 90 spec
+fixtures: all 1477 `assert_invalid` modules refused with the spec's message,
+all 1243 valid modules (module, assert_trap, assert_unlinkable) accepted from
+text and after `write-wasm` / `read-wasm`. Slice-1 and slice-2 tests keep
+passing.
 
-Not here: validation (slice 3), 3.0 encodings and syntax (#4; keep the room the
-brief's "3.0 room" row describes), moving LEB128 to `encoding-protocol`
-(filed separately).
+Not here: 3.0 rules (#4; keep the room the brief's "3.0 room" row describes),
+execution (slice 4), REPL input rules (slice 7), the use-value naming bug #8.
+Do not bump the `.asd` version (the release step does it: 0.3.0).
