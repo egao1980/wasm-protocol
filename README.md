@@ -2,7 +2,7 @@
 
 WebAssembly modules as Common Lisp data, for [cl-stack](https://github.com/egao1980/cl-stack): a module model, the text format (WAT) with comments kept, the binary format, a validator, and the generic functions an engine implements. Nick: `stack-wasm`.
 
-**Status: alpha, 0.2.0.** Slices 1 and 2 of [cl-stack#946](https://github.com/egao1980/cl-stack/issues/946) work: the module model, the WAT reader and printer (WebAssembly 2.0 core, no SIMD) with comments kept, and the binary reader and writer. Validator and engine come next. Brief: [docs/capabilities/wasm.md](https://github.com/egao1980/cl-stack/blob/main/docs/capabilities/wasm.md). Claude does most of the typing here, I steer.
+**Status: alpha, 0.3.0.** Slices 1 to 3 of [cl-stack#946](https://github.com/egao1980/cl-stack/issues/946) work: the module model, the WAT reader and printer (WebAssembly 2.0 core, no SIMD) with comments kept, the binary reader and writer, and the validator. The engine comes next. Brief: [docs/capabilities/wasm.md](https://github.com/egao1980/cl-stack/blob/main/docs/capabilities/wasm.md). Claude does most of the typing here, I steer.
 
 ```lisp
 (let ((m (stack-wasm:read-wat ";;@think 1
@@ -22,7 +22,7 @@ WebAssembly modules as Common Lisp data, for [cl-stack](https://github.com/egao1
   (stack-wasm:type-instructions (stack-wasm:read-wat-input "i64.eqz i32.add"))
   ;; => results (i32), params (i32 i64), NIL: a function [i32 i64] -> [i32]
   ```
-- Checked against all 90 `test/core/*.wast` files of the spec suite at `wg-2.0` (round trip, folded and flat; 581 malformed cases). Binary: 2656 modules compared with the `wat` crate (`wasm-tools parse`), 719 malformed binaries rejected.
+- Checked against all 90 `test/core/*.wast` files of the spec suite at `wg-2.0` (round trip, folded and flat; 581 malformed cases). Binary: 2656 modules compared with the `wat` crate (`wasm-tools parse`), 719 malformed binaries rejected. Validation: 1477 of 1477 `assert_invalid` modules refused with the spec's message, 1243 of 1243 valid modules pass (text and binary).
 
 Why: a WebAssembly session behind [repl-protocol](https://github.com/egao1980/repl-protocol), with an interpreter written in Lisp, so a trap stops with the stack live and a session saves as a plain `.wasm` file other runtimes load.
 
