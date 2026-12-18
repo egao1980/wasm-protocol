@@ -1,0 +1,18 @@
+(defsystem "wasm-protocol"
+  :version "0.0.1"
+  :description "WebAssembly modules as Lisp data for cl-stack: module model, WAT text with comments, binary format, validator, engine protocol"
+  :author "Nikolai Matiushev"
+  :license "MIT"
+  :pathname "src"
+  :serial t
+  :components ((:file "package"))
+  :in-order-to ((test-op (test-op "wasm-protocol/tests"))))
+
+(defsystem "wasm-protocol/tests"
+  :depends-on ("wasm-protocol" "rove")
+  :pathname "tests"
+  :serial t
+  :components ((:file "package"))
+  :perform (test-op (o c)
+             (unless (symbol-call :rove :run c)
+               (error "Tests failed: ~A" (component-name c)))))
