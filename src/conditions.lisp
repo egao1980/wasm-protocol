@@ -26,3 +26,38 @@ restart resolves it to an integer index, keeping the name."))
 and go on with the next one. Returns NIL when no such restart is active."
   (let ((restart (find-restart 'skip-field condition)))
     (when restart (invoke-restart restart))))
+
+(define-condition wasm-binary-error (wasm-error)
+  ((offset :initarg :offset :initform 0 :reader wasm-binary-error-offset)
+   (message :initarg :message :initform "malformed binary"
+            :reader wasm-binary-error-message))
+  (:report (lambda (c s)
+             (format s "WebAssembly binary error at offset ~D: ~A"
+                     (wasm-binary-error-offset c) (wasm-binary-error-message c))))
+  (:documentation "Malformed WebAssembly binary. OFFSET is the octet offset in the
+input where the offending item starts."))
+
+(define-condition wasm-custom-section-error (wasm-binary-error)
+  ((name :initarg :name :initform nil :reader wasm-custom-section-error-name))
+  (:report (lambda (c s)
+             (format s "Malformed ~S custom section at offset ~D: ~A"
+                     (wasm-custom-section-error-name c)
+                     (wasm-binary-error-offset c) (wasm-binary-error-message c))))
+  (:documentation "A malformed name or comments custom section. The SKIP-SECTION
+restart keeps it as a plain custom-section field."))
+
+(define-condition wasm-encode-error (wasm-error)
+  ((node :initarg :node :initform nil :reader wasm-encode-error-node)
+   (message :initarg :message :initform "no binary encoding"
+            :reader wasm-encode-error-message))
+  (:report (lambda (c s)
+             (format s "Cannot encode ~A as WebAssembly binary: ~A"
+                     (wasm-encode-error-node c) (wasm-encode-error-message c))))
+  (:documentation "A model the binary format cannot hold. NODE is the model object."))
+
+(defun skip-section (&optional condition)
+  "Invoke the SKIP-SECTION restart for CONDITION: keep the malformed custom section
+as a plain custom-section field and go on reading. Returns NIL when no such
+restart is active."
+  (let ((restart (find-restart 'skip-section condition)))
+    (when restart (invoke-restart restart))))

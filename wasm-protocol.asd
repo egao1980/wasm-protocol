@@ -1,5 +1,5 @@
 (defsystem "wasm-protocol"
-  :version "0.1.0"
+  :version "0.2.0"
   :description "WebAssembly modules as Lisp data for cl-stack: module model, WAT text with comments, binary format, validator, engine protocol"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -14,7 +14,10 @@
                (:file "numbers")
                (:file "parser")
                (:file "printer")
-               (:file "wast"))
+               (:file "wast")
+               (:file "binary-io")
+               (:file "binary-writer")
+               (:file "binary-reader"))
   :in-order-to ((test-op (test-op "wasm-protocol/tests"))))
 
 (defsystem "wasm-protocol/tests"
@@ -31,7 +34,12 @@
                (:file "printer")
                (:file "errors")
                (:file "input")
-               (:file "wast"))
+               (:file "wast")
+               (:file "binary")
+               (:file "binary-names")
+               (:file "binary-comments")
+               (:file "binary-errors")
+               (:file "binary-spec"))
   :perform (test-op (o c)
                     (unless (symbol-call :rove :run c)
                       (error "Tests failed: ~A" (component-name c)))))

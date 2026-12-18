@@ -52,6 +52,18 @@
    #:wast-command-name #:wast-command-action #:wast-command-expected
    #:wast-command-message
    #:wast-action #:wast-action-kind #:wast-action-module #:wast-action-name
-   #:wast-action-args))
+   #:wast-action-args
+   #:wasm-binary-error
+   #:wasm-binary-error-offset
+   #:wasm-binary-error-message
+   #:wasm-custom-section-error
+   #:wasm-custom-section-error-name
+   #:skip-section
+   #:wasm-encode-error
+   #:wasm-encode-error-node
+   #:wasm-encode-error-message
+   #:write-wasm
+   #:read-wasm
+   #:module-binary-form))
 
 (in-package #:wasm-protocol)
