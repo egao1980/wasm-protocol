@@ -61,3 +61,21 @@ as a plain custom-section field and go on reading. Returns NIL when no such
 restart is active."
   (let ((restart (find-restart 'skip-section condition)))
     (when restart (invoke-restart restart))))
+
+(define-condition wasm-validation-error (wasm-error)
+  ((message :initarg :message :initform "invalid module"
+            :reader wasm-validation-error-message)
+   (field :initarg :field :initform nil :reader wasm-validation-error-field)
+   (index :initarg :index :initform nil :reader wasm-validation-error-index)
+   (instruction :initarg :instruction :initform nil
+                :reader wasm-validation-error-instruction)
+   (path :initarg :path :initform nil :reader wasm-validation-error-path)
+   (expected :initarg :expected :initform nil :reader wasm-validation-error-expected)
+   (actual :initarg :actual :initform nil :reader wasm-validation-error-actual))
+  (:report (lambda (c s) (funcall 'report-validation-error c s)))
+  (:documentation "A module, field or instruction sequence that does not validate.
+MESSAGE in the reference interpreter's wording; FIELD the field checked (NIL in a
+bare sequence or for a module-level rule); INDEX an idx naming FIELD in its index
+space; INSTRUCTION the instruction node (NIL at the end of an expression); PATH
+where in FIELD; EXPECTED / ACTUAL the operand types for type errors, bottom
+first. The SKIP-FIELD restart goes on with the next field."))

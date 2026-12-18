@@ -17,7 +17,9 @@
                (:file "wast")
                (:file "binary-io")
                (:file "binary-writer")
-               (:file "binary-reader"))
+               (:file "binary-reader")
+               (:file "validate-expr")
+               (:file "validate"))
   :in-order-to ((test-op (test-op "wasm-protocol/tests"))))
 
 (defsystem "wasm-protocol/tests"
