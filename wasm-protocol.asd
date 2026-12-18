@@ -3,6 +3,7 @@
   :description "WebAssembly modules as Lisp data for cl-stack: module model, WAT text with comments, binary format, validator, engine protocol"
   :author "Nikolai Matiushev"
   :license "MIT"
+  :depends-on ("encoding-protocol")
   :pathname "src"
   :serial t
   :components ((:file "package"))
@@ -12,7 +13,17 @@
   :depends-on ("wasm-protocol" "rove")
   :pathname "tests"
   :serial t
-  :components ((:file "package"))
+  :components ((:file "package")
+               (:file "helpers")
+               (:file "model")
+               (:file "reader")
+               (:file "numbers")
+               (:file "strings")
+               (:file "comments")
+               (:file "printer")
+               (:file "errors")
+               (:file "input")
+               (:file "wast"))
   :perform (test-op (o c)
-             (unless (symbol-call :rove :run c)
-               (error "Tests failed: ~A" (component-name c)))))
+                    (unless (symbol-call :rove :run c)
+                      (error "Tests failed: ~A" (component-name c)))))
