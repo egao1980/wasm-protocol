@@ -23,7 +23,20 @@
   (out-vt sink type node))
 
 (defun scalar-string-p (string)
-  (every (lambda (ch) (not (<= #xD800 (char-code ch) #xDFFF))) string))
+  "True when STRING holds Unicode scalar values only. Where CHAR-CODE-LIMIT is
+#x10000 (ABCL) a high surrogate followed by a low one is one scalar value."
+  (loop with pairs-p = (<= char-code-limit #x10000)
+        with i = 0
+        while (< i (length string))
+        do (let ((code (char-code (char string i))))
+             (cond ((not (<= #xD800 code #xDFFF)) (incf i))
+                   ((and pairs-p
+                         (<= #xD800 code #xDBFF)
+                         (< (1+ i) (length string))
+                         (<= #xDC00 (char-code (char string (1+ i))) #xDFFF))
+                    (incf i 2))
+                   (t (return nil))))
+        finally (return t)))
 
 (defun out-name (sink string node)
   (unless (and (stringp string) (scalar-string-p string))
