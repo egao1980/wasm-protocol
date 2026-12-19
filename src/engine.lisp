@@ -256,20 +256,23 @@ for a re-exported import (IMPORT-CONTEXTS in import order), else MODULE."
                     (cons (export-name export) (if imported (first imported) module))))))
 
 (defun instantiate (engine module &key imports (validate t))
-  "Instantiate MODULE on ENGINE. VALIDATE runs validate-module first. IMPORTS: an
-alist (module-name . provider), a provider a wasm-instance or an alist (name .
-extern); the first entry wins. Resolves every import (wasm-link-error), then
-calls ENGINE-INSTANTIATE."
+  "Instantiate MODULE on ENGINE: a wasm-module, WAT text (a string) or forms (a
+list, see READ-WAT-FORMS), read with READ-WAT. VALIDATE runs validate-module
+first. IMPORTS: an alist (module-name . provider), a provider a wasm-instance
+or an alist (name . extern); the first entry wins. Resolves every import
+(wasm-link-error), then calls ENGINE-INSTANTIATE."
+  (when (typep module '(or string cons))
+    (setf module (read-wat module)))
   (when validate (validate-module module))
   (with-identity-caches
-      (let* ((resolved (mapcar (lambda (import)
-                                 (multiple-value-list (resolve-import imports import module)))
-                               (module-imports module)))
-             (instance (engine-instantiate engine module (mapcar #'first resolved))))
-        (when (typep instance 'wasm-instance)
-          (setf (%instance-export-contexts instance)
-                (export-contexts module (mapcar #'second resolved))))
-        instance)))
+    (let* ((resolved (mapcar (lambda (import)
+                               (multiple-value-list (resolve-import imports import module)))
+                             (module-imports module)))
+           (instance (engine-instantiate engine module (mapcar #'first resolved))))
+      (when (typep instance 'wasm-instance)
+        (setf (%instance-export-contexts instance)
+              (export-contexts module (mapcar #'second resolved))))
+      instance)))
 
 ;;; Calls
 

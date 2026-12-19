@@ -15,6 +15,14 @@
   (:documentation "Malformed WebAssembly text. LINE and COLUMN count from 1 at the
 offending token."))
 
+(define-condition wat-reader-error (reader-error wat-syntax-error) ()
+  (:report (lambda (c s)
+             (format s "WAT syntax error in #w~@[ at line ~A~]~@[, column ~A~]: ~A"
+                     (wat-syntax-error-line c) (wat-syntax-error-column c)
+                     (wat-syntax-error-message c))))
+  (:documentation "Malformed WAT read by the #w reader macro (WAT-READTABLE). LINE and
+COLUMN count from 1 at the ( after #w. :STREAM is the stream being read."))
+
 (define-condition wat-unknown-identifier (wat-syntax-error)
   ((name :initarg :name :initform nil :reader wat-unknown-identifier-name)
    (space :initarg :space :initform nil :reader wat-unknown-identifier-space))

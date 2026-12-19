@@ -145,6 +145,11 @@ first), or NIL."
   (:documentation "Engine (:live-frames): run INSTRUCTIONS (typed by the protocol)
 in FRAME; a list of the values left. The engine refuses a call of another thread."))
 
+(defun node-list-p (source)
+  "SOURCE is a list of nodes (NIL included): every element a wasm-node. Any
+other list is forms."
+  (and (listp source) (every (lambda (x) (typep x 'wasm-node)) source)))
+
 (defgeneric eval-in-frame (frame source)
   (:documentation "Run SOURCE in FRAME: WAT instructions (ids of FRAME's locals
 and its module resolve), or a list of instruction nodes. The protocol checks the
@@ -158,7 +163,7 @@ that takes operands: wasm-validation-error), then calls ENGINE-EVAL-IN-FRAME.")
            (module (instance-module instance)))
       (require-capability (instance-engine instance) :live-frames 'eval-in-frame)
       (let ((instructions
-              (if (listp source)
+              (if (node-list-p source)
                   source
                   (multiple-value-bind (object kind)
                       (read-wat-input source :module module :func (frame-func frame))
@@ -331,7 +336,7 @@ repeats is a duplicate (wat-syntax-error); add the new types under new names.")
     (require-capability (instance-engine instance) :redefine 'redefine-fields)
     (let ((module (instance-module instance))
           (fields source))
-      (unless (listp source)
+      (unless (node-list-p source)
         (multiple-value-bind (read kind read-replaces)
             (read-wat-input source :module module :redefine t)
           (unless (eq kind :fields)

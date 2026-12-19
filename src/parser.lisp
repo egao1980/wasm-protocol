@@ -1521,14 +1521,23 @@ vector, or a pathname read as octets."
     ((vector (unsigned-byte 8)) (octets-string source (cons 1 1)))
     (stream (read-stream-text source))))
 
+(defun source-items (source)
+  "Top-level items of SOURCE: a list is forms (FORMS-ITEMS), anything else text."
+  (if (listp source)
+      (forms-items source)
+      (lex (source-string source))))
+
 (defun read-wat (source)
-  "Read SOURCE (string, character stream, UTF-8 octet vector or pathname) as a
-wasm-module: one (module ...) or bare module fields."
+  "Read SOURCE (string, character stream, UTF-8 octet vector, pathname, or a list
+of forms as READ-WAT-FORMS takes) as a wasm-module: one (module ...) or bare
+module fields."
   (let ((*def-pos* (make-hash-table :test 'eq)))
-    (parse-module-items (lex (source-string source)))))
+    (parse-module-items (source-items source))))
 
 (defun read-wat-input (source &key module redefine func)
-  "Read SOURCE as a module, module fields or instructions.
+  "Read SOURCE as a module, module fields or instructions. SOURCE is WAT text (a
+string, character stream, UTF-8 octet vector or pathname) or a list of forms
+(see READ-WAT-FORMS).
 Values: the object, its kind (:module, :fields or :instructions) and, for
 fields, the redefinitions. Ids in fields and instructions resolve against
 MODULE; new fields are appended after its fields. A field whose $name MODULE
@@ -1545,8 +1554,12 @@ REDEFINE or MODULE, and for :module and :instructions input. FUNC, a func
 node: ids of locals in instructions resolve against its params and locals.
 MODULE is not modified."
   (declare (type (or null func) func))
-  (let* ((items (lex (source-string source)))
-         (*def-pos* (make-hash-table :test 'eq))
+  (read-items (source-items source) :module module :redefine redefine :func func))
+
+(defun read-items (items &key module redefine func)
+  "READ-WAT-INPUT of top-level ITEMS: tokens and groups, from text or forms."
+  (declare (type (or null func) func))
+  (let* ((*def-pos* (make-hash-table :test 'eq))
          (*pending* '())
          (c (make-cur items nil))
          (first (cpeek c))

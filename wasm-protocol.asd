@@ -28,7 +28,10 @@
                (:file "host")
                (:file "capabilities")
                (:file "debug")
-               (:file "snapshot"))
+               (:file "snapshot")
+               (:file "forms")
+               (:file "forms-out")
+               (:file "wat-reader"))
   :in-order-to ((test-op (test-op "wasm-protocol/tests"))))
 
 (defsystem "wasm-protocol/conformance"
