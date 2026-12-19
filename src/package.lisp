@@ -294,6 +294,7 @@
    #:heap-type-subtype-p
    #:extern-type-identity
    #:value-type-identity
-   #:ref-value-matches-p))
+   #:ref-value-matches-p
+   #:value-constant))
 
 (in-package #:wasm-protocol)

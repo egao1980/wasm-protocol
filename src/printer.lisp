@@ -449,16 +449,25 @@ supertypes, else (sub final? idx* comptype)."
                (when (module-fields module)
                  (lambda () (mapc #'print-field (module-fields module)))))))
 
-(defun write-wat (object &key stream (style :folded))
-  "Print OBJECT (a wasm-module, a field, an instruction, or a list of fields or
-instructions) as WAT in STYLE :folded or :flat. Returns a string when STREAM is
-NIL, else OBJECT."
+(defun write-wat (object &key stream (style :folded) module)
+  "Print OBJECT as WAT in STYLE :folded or :flat: a wasm-module, a field, an
+instruction, a list of fields or instructions, or a type on one line (a val-type
+such as i32 or (ref null $t); a func-type, struct-type or array-type as
+(func ...), (struct ...), (array ...); a type-use as its (type ...), (param ...)
+and (result ...) parts). MODULE, a wasm-module, gives instructions printed outside
+it its functions and types, so call and struct.new fold. Returns a string when
+STREAM is NIL, else OBJECT. Anything else signals a TYPE-ERROR."
   (check-type style (member :folded :flat))
   (flet ((emit (out)
-           (let ((*out* out) (*indent* 0) (*style* style))
+           (let ((*out* out) (*indent* 0) (*style* style)
+                 (*funcs* (if module (func-space module) *funcs*))
+                 (*types* (if module (coerce (module-types module) 'simple-vector) *types*)))
              (etypecase object
                (wasm-module (print-module object))
                (instruction (print-instrs (list object)))
+               ((or num-type ref-type) (emit-line "~A" (vt-text object)))
+               ((or func-type struct-type array-type) (emit-line "~A" (comp-type-text object)))
+               (type-use (emit-line "~A" (string-left-trim " " (type-use-text object))))
                (list (if (every (lambda (x) (typep x 'instruction)) object)
                          (print-instrs object)
                          (mapc #'print-field object)))

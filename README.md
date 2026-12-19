@@ -202,7 +202,7 @@ Short lists by task. The full contract, with every accessor and the exact rules,
 | Function | What it does |
 |----------|--------------|
 | `read-wat` | A whole module, or bare fields, from WAT text. |
-| `write-wat` | Print a module or node as WAT, `:style :folded` (default) or `:flat`. |
+| `write-wat` | Print a module, node or type as WAT, `:style :folded` (default) or `:flat`. `:module` lets instructions outside it fold (`struct.new`, `call`). |
 | `read-wat-input` | REPL input (fields or instructions) against an existing module. |
 | `split-wat-input` | The top-level items of REPL input as `(kind start end)`. |
 | `read-wast` | A `.wast` spec test script. |
@@ -228,6 +228,7 @@ An engine is any class that implements these. [wasm-backend-lisp](https://github
 | `global-value`, `memory-read`, `memory-write`, `memory-grow`, `table-ref`, `table-grow` | Read and change an instance's state from Lisp. |
 | `engine-capabilities` | What the engine can do: `:fuel`, `:live-frames`, `:step`, `:interrupt`, `:redefine`, `:snapshot`. |
 | `snapshot-instance` | An idle instance as a plain module holding its current state, ready for `write-wasm`. |
+| `value-constant` | A value as the constant instructions that build it (`i32.const`, `ref.func`, `struct.new` over a tree), or NIL when it has none. |
 
 Fuel is a budget of instructions: a call that runs out stops with `wasm-fuel-exhausted`.
 

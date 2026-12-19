@@ -1,5 +1,5 @@
 (defsystem "wasm-protocol"
-  :version "0.15.0"
+  :version "0.16.0"
   :description "WebAssembly modules as Lisp data for cl-stack: module model, WAT text with comments, binary format, validator, engine protocol"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -100,6 +100,7 @@
                (:file "snapshot-tables")
                (:file "snapshot-module")
                (:file "snapshot-values")
+               (:file "value-constant")
                (:file "snapshot-memory64"))
   :perform (test-op (o c)
                     (unless (symbol-call :rove :run c)
