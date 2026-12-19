@@ -11,7 +11,7 @@
   (ok (= 90 (length (spec-fixture-files :suite :wg-2.0))))
   (let ((files (spec-fixture-files :suite :wg-3.0))
         (directory (spec-fixture-directory :suite :wg-3.0)))
-    (ok (= 87 (length files)))
+    (ok (= 153 (length files)))
     (ok (every (lambda (f) (equal "wast" (pathname-type f))) files))
     (ok (equal "br_on_non_null.wast" (enough-namestring (first files) directory))
         "sorted by path relative to the suite directory")

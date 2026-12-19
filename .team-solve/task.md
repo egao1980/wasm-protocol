@@ -4,44 +4,45 @@ test-system: wasm-protocol/tests
 brief: ../lane-cl-stack-wasm-3/docs/capabilities/wasm.md
 ---
 
-# WebAssembly 3.0, slice 4: exceptions (wasm-protocol#33)
+# WebAssembly 3.0, slice 5: SIMD (wasm-protocol#34)
 
-Implement the brief's section "WebAssembly 3.0, slice 4: exceptions" in
-wasm-protocol (part of #4, epic cl-stack#946):
+Implement the brief's section "WebAssembly 3.0, slice 5: SIMD" in
+wasm-protocol (part of #4, epic cl-stack#946): fixed-width 128-bit SIMD and
+relaxed SIMD.
 
-- Model: field class `tag` (`tag-name`, `tag-type-use`), `module-tags`;
-  imports and exports of kind `:tag` (an imported tag's description is a `tag`
-  node, as for the other kinds, so its `$name` survives); heap type `:exn`.
-  Instructions `throw` (tag-idx), `throw_ref`, `try_table` (args: one list of
-  catch clauses `(:catch t l)`, `(:catch_ref t l)`, `(:catch_all l)`,
-  `(:catch_all_ref l)`). New symbols exported.
-- WAT reader and printer: `tag` fields, imports, exports; `exnref`,
-  `(ref null? exn)`; `throw`, `throw_ref`, `try_table` flat and folded.
-  Legacy `try` / `catch` / `delegate` / `rethrow` stay malformed.
-- Binary reader and writer: tag section 13 (between memory and global), import
-  / export kind 0x04, `exnref` 0x69, opcodes 0x08 0x0A 0x1F and catch
-  encodings 0x00-0x03; name section subsection 11 (tag names, imports first).
-- Validator: `"non-empty tag result type"`, `"unknown tag"`, throw / throw_ref
-  typing and unreachable, try_table catch label typing.
-- Engine protocol: `wasm-exception` (under `wasm-error`, not a trap; readers
-  `wasm-exception-object` / `-tag` / `-values`, report "uncaught exception
-  ..."), `tag-extern` (`extern-kind` `:tag`), `make-host-tag`,
-  `exception-object` / `make-exception-object` / `exception-object-tag` /
-  `exception-object-values`, `throw-exception`; exnref values in
-  `to-wasm-value`; host functions pass `wasm-exception` through unwrapped.
-- `.wast`: `assert_exception` (kind `:assert-exception`); the conformance
-  runner passes it when the action signals `wasm-exception`.
+- Model: number type `v128` (`num-type-kind` `:v128`, designator `:v128`).
+  `v128.const` args `(bits)`: one unsigned integer, lane 0 in the low bits.
+  Every SIMD instruction under the spec's name as a keyword
+  (`:i8x16.add`, `:v128.load32_lane`, `:f32x4.relaxed_madd`, ...);
+  `extract_lane` / `replace_lane` args `(lane)`, `i8x16.shuffle` args
+  `(lanes)` (16 integers), memory ops `(memarg)`, lane loads / stores
+  `(memarg lane)`.
+- WAT reader and printer: `v128.const` in every shape with the spec's lane
+  literal rules; the printer writes `v128.const i32x4` with four unsigned hex
+  lanes (bits kept, shape not); lanes, shuffles, memargs as the spec.
+- Binary reader and writer: prefix 0xFD + u32 opcode (relaxed 0x100-0x113),
+  16-byte `v128.const` and shuffle immediates, lane byte, value type 0x7B.
+- Validator: the spec's typing of every SIMD instruction; "invalid lane
+  index"; "alignment must not be larger than natural" by lane / access size;
+  v128 in params, results, locals, globals, blocks, `select` (typed or not).
+- Engine protocol: `to-wasm-value` for `:v128` (0 ... 2^128-1 out; in also
+  down to -2^127, taken modulo 2^128; anything else `wasm-value-error`
+  "type mismatch"); `wasm-value-equal` by `=`; host functions take and give
+  v128 the same way.
+- `.wast` and the conformance runner: `v128.const` in actions and results;
+  `nan:canonical` / `nan:arithmetic` lanes in float-shaped results, checked
+  lane by lane; `(either result...)` in `assert_return` passes when any
+  alternative matches.
 
-Acceptance: `tests/spec-3.lisp` over the 87 frozen wg-3.0 files (6 new;
-`exceptions/tag.wast` is not among them, it needs slice 6's rec groups),
-`tests/exceptions.lisp`, the new engine-tests (`exception-condition`,
-`host-tags`, `exception-objects`, `throw-exception-from-lisp`,
-`exceptions-pass-through-host-functions`, `runner-assert-exception`), the
-counts in `tests/engine-runner-3.lisp` / `tests/engine-runner-spec.lisp`.
-Every existing test stays green.
+Acceptance: `tests/spec-3.lisp` over the 153 frozen wg-3.0 files (66 new:
+`simd/*.wast` 59, `relaxed-simd/*.wast` 7; none needs GC), `tests/simd.lisp`,
+the new engine-tests (`v128-values-convert`, `v128-value-equality`,
+`v128-pass-through`, `runner-v128-lane-patterns-and-either`), the counts in
+`tests/engine-runner-3.lisp` / `tests/engine-runner-spec.lisp`. No wg-2.0
+command is superseded. Every existing test stays green.
 
 Do not edit `tests/` (fixtures included), this file or the brief. Version bump
-to 0.11.0 in the .asd and the README status line are part of the work.
+to 0.12.0 in the .asd and the README status line are part of the work.
 Lisp files: lisp-mcp edits only (mcp__lisp-code__*), live image through
 mcp__lisp-image__* with a connection named after your step; disconnect it
 (kill) when you finish.

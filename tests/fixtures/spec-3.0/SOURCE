@@ -26,3 +26,7 @@ Slice 4 (#33, exceptions):
   exceptions/throw.wast, exceptions/throw_ref.wast, exceptions/try_table.wast,
   exports.wast, imports.wast, instance.wast
   (exceptions/tag.wast waits for slice 6: its link-time typing tests use rec groups)
+
+Slice 5 (#34, SIMD):
+  simd/*.wast (59; not simd/meta/, the generator scripts),
+  relaxed-simd/*.wast (7)
