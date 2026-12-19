@@ -119,3 +119,42 @@ not called and the instance's module stays."
           (format nil "refused: ~A" source))
       (ok (null (stub-log (instance-engine instance))) "the engine is not called")
       (ok (eq old (instance-module instance))))))
+
+;;; #22: an engine that installs the fields, then fails as a segment would.
+
+(defclass failing-instance (stub-instance)
+  ((failure :initarg :failure :reader failing-failure)))
+
+(defmethod engine-redefine-fields ((instance failing-instance) fields replaces module)
+  (call-next-method)
+  (error (failing-failure instance)))
+
+(defun failing-redefinition (failure)
+  "Redefine $f on an instance whose engine then signals FAILURE. Returns the old
+module, the module seen when FAILURE is signalled, the module after it unwound."
+  (let* ((instance (make-instance 'failing-instance
+                                  :engine (make-instance 'stub-engine)
+                                  :module (module-of *live*)
+                                  :failure failure))
+         (old (instance-module instance))
+         (seen nil))
+    (handler-case
+        (handler-bind ((error (lambda (c)
+                                (declare (ignore c))
+                                (setf seen (instance-module instance)))))
+          (redefine-fields instance "(func $f (result i32) (i32.const 2))"))
+      (error () nil))
+    (values old seen (instance-module instance))))
+
+(deftest debug-redefine-segment-trap
+  (multiple-value-bind (old seen after)
+      (failing-redefinition (make-condition 'wasm-memory-out-of-bounds))
+    (ok (not (eq old seen)) "the merged module is current when the trap is signalled")
+    (ok (eq seen after) "and stays after the trap unwinds")
+    (ok (= 2 (first (instruction-args (first (func-body (first (module-funcs after))))))) "it holds the new $f")))
+
+(deftest debug-redefine-other-error-keeps-module
+  (multiple-value-bind (old seen after)
+      (failing-redefinition (make-condition 'wasm-access-error :message "maximum below current size"))
+    (ok (eq old seen))
+    (ok (eq old after) "an error that is not a trap leaves the old module")))
