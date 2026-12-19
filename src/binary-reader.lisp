@@ -12,6 +12,7 @@
   (tables '())
   (memories '())
   (globals '())
+  (tags '())
   (exports '())
   (start nil)
   (elems '())
@@ -70,6 +71,7 @@
          (n (in-leb cur 33 t)))
     (cond ((= n -16) :func)
           ((= n -17) :extern)
+          ((= n -23) :exn)
           ((and (>= n 0) (<= n #xFFFFFFFF)) (new-idx n :type))
           (t (binary-error cur start "malformed heap type")))))
 
@@ -81,6 +83,7 @@
     (case byte
       (#x70 (make-val-type :funcref))
       (#x6F (make-val-type :externref))
+      (#x69 (make-val-type :exnref))
       ((#x63 #x64) (make-instance 'ref-type :nullable (= byte #x63)
                                             :heap-type (in-heap-type cur)))
       (t (binary-error cur start "malformed reference type")))))
@@ -174,6 +177,7 @@ index, then a u64 offset."
                  (append labels (list (label-idx cur stack)))))
     (:func (list (new-idx (in-u32 cur) :func)))
     (:type (list (new-idx (in-u32 cur) :type)))
+    (:tag (list (new-idx (in-u32 cur) :tag)))
     (:local (list (new-idx (in-u32 cur) :local func)))
     (:global (list (new-idx (in-u32 cur) :global)))
     (:table (list (new-idx (in-u32 cur) :table)))
@@ -212,6 +216,17 @@ offset of the terminator."
           (#x05 (return (values (nreverse out) :else start)))
           (t (push (in-instr cur byte start stack func) out)))))))
 
+(defun in-catch (cur stack)
+  "A try_table catch clause; its label is a depth in STACK, the label context
+outside the try_table."
+  (let* ((at (bin-cur-pos cur))
+         (byte (in-u8 cur)))
+    (case byte
+      ((0 1) (let ((tag (new-idx (in-u32 cur) :tag)))
+               (list (if (= byte 0) :catch :catch_ref) tag (label-idx cur stack))))
+      ((2 3) (list (if (= byte 2) :catch_all :catch_all_ref) (label-idx cur stack)))
+      (t (binary-error cur at "malformed catch clause")))))
+
 (defun in-instr (cur byte start stack func)
   (let ((info (cond ((= byte #xFC) (gethash (in-u32 cur) *op-by-fc*))
                     ((= byte #x1C) (find-op "select"))
@@ -231,6 +246,17 @@ offset of the terminator."
                (multiple-value-bind (else end2 at2) (in-instrs cur inner func)
                  (when (eq end2 :else) (binary-error cur at2 "else outside if"))
                  (setf (slot-value insn 'else) else)))))
+         insn))
+      (:try-table
+       (let* ((use (in-block-type cur))
+              (bt (and (or (type-use-index use) (type-use-results use)) use))
+              (catches (in-vec cur (lambda () (in-catch cur stack))))
+              (insn (make-instance 'instruction :op :try_table :block-type bt
+                                                :args (list catches))))
+         (push insn *labelled*)
+         (multiple-value-bind (body end at) (in-instrs cur (cons insn stack) func)
+           (when (eq end :else) (binary-error cur at "else outside if"))
+           (setf (slot-value insn 'body) body))
          insn))
       (:select
        (make-instance 'instruction :op :select
@@ -272,6 +298,12 @@ offset of the terminator."
                     (vector-push-extend def (rs-types *rs*))
                     def)))))
 
+(defun read-tag-type (cur)
+  "A tag type: attribute 0x00, then a type index."
+  (let ((at (bin-cur-pos cur)))
+    (unless (zerop (in-u8 cur)) (binary-error cur at "malformed tag attribute"))
+    (make-instance 'tag :type-use (type-use-for (in-u32 cur)))))
+
 (defun read-import (cur)
   (let* ((module (in-name cur))
          (name (in-name cur))
@@ -285,7 +317,8 @@ offset of the terminator."
                   (:memory (make-instance 'memory :limits (in-limits cur)))
                   (:global (let ((type (in-val-type cur)))
                              (make-instance 'global :val-type type
-                                                    :mutable (in-mutability cur)))))))
+                                                    :mutable (in-mutability cur))))
+                  (:tag (read-tag-type cur)))))
       (make-instance 'wasm-import :module module :name name :desc desc :kind kind))))
 
 (defun ref-func-item (cur)
@@ -379,6 +412,7 @@ expr (a table with an init expression)."
     (:table (setf (rs-tables *rs*) (in-vec cur (lambda () (read-table cur)))))
     (:memory (setf (rs-memories *rs*)
                    (in-vec cur (lambda () (make-instance 'memory :limits (in-limits cur))))))
+    (:tag (setf (rs-tags *rs*) (in-vec cur (lambda () (read-tag-type cur)))))
     (:global (setf (rs-globals *rs*)
                    (in-vec cur (lambda ()
                                  (let* ((type (in-val-type cur))
@@ -511,7 +545,7 @@ expr (a table with an init expression)."
                       (sub-end (+ (bin-cur-pos cur) size)))
                  (when (> sub-end end)
                    (binary-error cur at "name subsection runs past the section"))
-                 (cond ((member id '(0 1 2 3 4 5 6 7 8 9 12))
+                 (cond ((member id '(0 1 2 3 4 5 6 7 8 9 11 12))
                         (unless (> id last)
                           (binary-error cur at "name subsection ~D out of order or repeated" id))
                         (setf last id)
@@ -536,7 +570,8 @@ expr (a table with an init expression)."
                       (cons 6 (space-vector :memory (rs-memories *rs*)))
                       (cons 7 (space-vector :global (rs-globals *rs*)))
                       (cons 8 (coerce (rs-elems *rs*) 'vector))
-                      (cons 9 (coerce (rs-datas *rs*) 'vector)))))
+                      (cons 9 (coerce (rs-datas *rs*) 'vector))
+                      (cons 11 (space-vector :tag (rs-tags *rs*))))))
     (flet ((set-names (id vector)
              (loop for (index . name) in (gethash id table)
                    for node = (nth-or-nil index vector)
@@ -570,6 +605,7 @@ expr (a table with an init expression)."
                       (cons :global (space-vector :global (rs-globals *rs*)))
                       (cons :elem (coerce (rs-elems *rs*) 'vector))
                       (cons :data (coerce (rs-datas *rs*) 'vector))
+                      (cons :tag (space-vector :tag (rs-tags *rs*)))
                       (cons :type (rs-types *rs*)))))
     (loop for (idx space aux) in (rs-fixups *rs*)
           for value = (idx-value idx)
@@ -604,6 +640,7 @@ expr (a table with an init expression)."
     (:table (rs-tables *rs*))
     (:memory (rs-memories *rs*))
     (:global (rs-globals *rs*))
+    (:tag (rs-tags *rs*))
     (:export (rs-exports *rs*))
     (:start (and (rs-start *rs*) (list (rs-start *rs*))))
     (:elem (rs-elems *rs*))

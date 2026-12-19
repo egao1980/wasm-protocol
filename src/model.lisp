@@ -59,15 +59,17 @@ the initarg is the keyword named like SLOT."
 (define-node ref-type (val-type)
   ((nullable ref-type-nullable t)
    (heap-type ref-type-heap-type))
-  "A reference type: NULLABLE flag and HEAP-TYPE: :func, :extern, or an idx (a
-type index as written, name kept).")
+  "A reference type: NULLABLE flag and HEAP-TYPE: :func, :extern, :exn, or an idx
+(a type index as written, name kept).")
 
 (defun make-val-type (designator)
-  "The value type named by DESIGNATOR: :i32 :i64 :f32 :f64 :funcref :externref."
+  "The value type named by DESIGNATOR: :i32 :i64 :f32 :f64 :funcref :externref
+:exnref."
   (ecase designator
     ((:i32 :i64 :f32 :f64) (make-instance 'num-type :kind designator))
     (:funcref (make-instance 'ref-type :nullable t :heap-type :func))
-    (:externref (make-instance 'ref-type :nullable t :heap-type :extern))))
+    (:externref (make-instance 'ref-type :nullable t :heap-type :extern))
+    (:exnref (make-instance 'ref-type :nullable t :heap-type :exn))))
 
 (define-node limits (model-object)
   ((minimum limits-min 0)
@@ -131,6 +133,11 @@ type index as written, name kept).")
    (mutable global-mutable)
    (init global-init))
   "A global; INIT is a list of instructions (NIL for an import).")
+
+(define-node tag (wasm-node)
+  ((name tag-name)
+   (type-use tag-type-use))
+  "A tag (or an imported tag's description): TYPE-USE, params only.")
 
 (define-node wasm-import (wasm-node)
   ((module import-module)
@@ -215,6 +222,8 @@ type index as written, name kept).")
 (defun module-tables (module) (fields-of-type module 'table))
 (defun module-memories (module) (fields-of-type module 'memory))
 (defun module-globals (module) (fields-of-type module 'global))
+
+(defun module-tags (module) (fields-of-type module 'tag))
 (defun module-exports (module) (fields-of-type module 'wasm-export))
 (defun module-elems (module) (fields-of-type module 'element-segment))
 (defun module-datas (module) (fields-of-type module 'data-segment))

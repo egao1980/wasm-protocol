@@ -401,6 +401,31 @@ Values: the instructions and the stop token (NIL when C ran out)."
     (when (and id (not (equal (tok-text id) label)))
       (syntax-error-at id "mismatching label $~A" (tok-text id)))))
 
+(defparameter *catch-kinds*
+  '(("catch" . :catch) ("catch_ref" . :catch_ref)
+    ("catch_all" . :catch_all) ("catch_all_ref" . :catch_all_ref))
+  "The catch clauses of try_table.")
+
+(defun opt-block-type (use)
+  "USE, or NIL when it has no index, params or results (try_table without a
+block type)."
+  (and (or (type-use-index use) (type-use-params use) (type-use-results use)) use))
+
+(defun parse-catches (c)
+  "The catch clauses at C: lists (KIND TAG-IDX LABEL-IDX) or (KIND LABEL-IDX),
+in written order. Labels resolve in the context of *LABELS* as it is: outside
+the try_table."
+  (loop for item = (cpeek c)
+        for kind = (and (grp-p item) (kw-p (group-head item))
+                        (lookup-keyword (tok-text (group-head item)) *catch-kinds*))
+        while kind
+        collect (let ((gc (enter (cnext c))))
+                  (prog1 (if (member kind '(:catch :catch_ref))
+                             (let ((tag (parse-idx gc :tag)))
+                               (list kind tag (parse-label gc)))
+                             (list kind (parse-label gc)))
+                    (expect-end gc)))))
+
 (defun parse-flat (tok c)
   (let ((leading (drain))
         (info (find-op-or-fail tok)))
@@ -417,6 +442,20 @@ Values: the instructions and the stop token (NIL when C ran out)."
          (check-end-label c label)
          (make-instance 'instruction :op (op-info-keyword info) :label label :block-type bt
                                      :body body :comments leading :trailing-comments trailing)))
+      (:try-table
+       (let (label bt catches body trailing)
+         (let ((*pending* '()))
+           (setf label (id-name (opt-id c))
+                 bt (opt-block-type (parse-type-use c))
+                 catches (parse-catches c))
+           (multiple-value-bind (instrs stop)
+               (let ((*labels* (cons label *labels*))) (parse-instrs c '("end")))
+             (unless stop (syntax-error-at (cur-end c) "missing end"))
+             (setf body instrs trailing (drain))))
+         (check-end-label c label)
+         (make-instance 'instruction :op :try_table :label label :block-type bt
+                                     :args (list catches) :body body :comments leading
+                                     :trailing-comments trailing)))
       (:if
        (let (label bt then then-trailing else else-trailing stop)
          (let ((*pending* '()))
@@ -457,6 +496,15 @@ Values: the instructions and the stop token (NIL when C ran out)."
                   (body (let ((*labels* (cons label *labels*))) (parse-instrs c))))
              (list (make-instance 'instruction :op (op-info-keyword info) :label label
                                                :block-type bt :body body :comments leading
+                                               :trailing-comments (drain)))))
+          (:try-table
+           (let* ((label (id-name (opt-id c)))
+                  (bt (opt-block-type (parse-type-use c)))
+                  (catches (parse-catches c))
+                  (body (let ((*labels* (cons label *labels*))) (parse-instrs c))))
+             (list (make-instance 'instruction :op :try_table :label label
+                                               :block-type bt :args (list catches)
+                                               :body body :comments leading
                                                :trailing-comments (drain)))))
           (:if (parse-folded-if c leading))
           (t
@@ -575,6 +623,7 @@ Values: the instructions and the stop token (NIL when C ran out)."
                '()
                (list (parse-idx c :func))))
     (:type (list (parse-idx c :type)))
+    (:tag (list (parse-idx c :tag)))
     (:elem (list (parse-idx c :elem)))
     (:data (list (parse-idx c :data)))
     (:label (list (parse-label c)))
@@ -815,6 +864,16 @@ Values: the instructions and the stop token (NIL when C ran out)."
                                   id)))
             (cons global (make-exports exports global name :global)))))))
 
+(defun parse-tag-field (c ctx)
+  (let* ((id (opt-id c))
+         (name (id-name id))
+         (exports (parse-inline-exports c))
+         (import (parse-inline-import c ctx))
+         (tag (note-def (make-instance 'tag :name name :type-use (parse-type-use c :names t))
+                        id)))
+    (cons (if import (make-import import tag :tag) tag)
+          (make-exports exports tag name :tag))))
+
 (defun parse-import-field (c ctx group)
   (when (mctx-defined ctx)
     (syntax-error-at group "import after a definition"))
@@ -823,9 +882,8 @@ Values: the instructions and the stop token (NIL when C ran out)."
          (desc-group (cnext c))
          (head (and (grp-p desc-group) (group-head desc-group)))
          (kind (and (kw-p head)
-                    (lookup-keyword (tok-text head) '(("func" . :func) ("table" . :table)
-                                                      ("memory" . :memory)
-                                                      ("global" . :global))))))
+                    (lookup-keyword (tok-text head) '(("func" . :func) ("table" . :table) ("memory" . :memory) ("global" . :global)
+                                                      ("tag" . :tag))))))
     (unless kind
       (syntax-error-at (or desc-group (cur-end c)) "unexpected token ~A: expected an import description"
                        (item-text desc-group)))
@@ -841,7 +899,8 @@ Values: the instructions and the stop token (NIL when C ran out)."
                                                    :limits (parse-limits gc (opt-address-type gc))))
                    (:global (multiple-value-bind (type mutable) (parse-global-type gc)
                               (make-instance 'global :name (id-name id) :val-type type
-                                                     :mutable mutable))))))
+                                                     :mutable mutable)))
+                   (:tag (make-instance 'tag :name (id-name id) :type-use (parse-type-use gc :names t))))))
       (expect-end gc)
       (note-def desc id)
       (list (make-import (cons module name) desc kind)))))
@@ -851,9 +910,8 @@ Values: the instructions and the stop token (NIL when C ran out)."
          (group (cnext c))
          (head (and (grp-p group) (group-head group)))
          (kind (and (kw-p head)
-                    (lookup-keyword (tok-text head) '(("func" . :func) ("table" . :table)
-                                                      ("memory" . :memory)
-                                                      ("global" . :global))))))
+                    (lookup-keyword (tok-text head) '(("func" . :func) ("table" . :table) ("memory" . :memory) ("global" . :global)
+                                                      ("tag" . :tag))))))
     (unless kind
       (syntax-error-at (or group (cur-end c)) "unexpected token ~A: expected an export description"
                        (item-text group)))
@@ -961,6 +1019,7 @@ Values: the instructions and the stop token (NIL when C ran out)."
                         ((string= text "table") (parse-table-field c ctx))
                         ((string= text "memory") (parse-memory-field c ctx))
                         ((string= text "global") (parse-global-field c ctx))
+                        ((string= text "tag") (parse-tag-field c ctx))
                         ((string= text "import") (parse-import-field c ctx group))
                         ((string= text "export") (parse-export-field c))
                         ((string= text "start") (parse-start-field c ctx group))
@@ -976,7 +1035,7 @@ Values: the instructions and the stop token (NIL when C ran out)."
 (defun note-fields (ctx nodes)
   (dolist (node nodes)
     (typecase node
-      ((or func table memory global) (setf (mctx-defined ctx) t))
+      ((or func table memory global tag) (setf (mctx-defined ctx) t))
       (start (setf (mctx-start ctx) t)))))
 
 (defun ctx-for-fields (fields)
@@ -1017,6 +1076,7 @@ offsets (see *WIDE-OFFSETS*)."
     (table (table-name node))
     (memory (memory-name node))
     (global (global-name node))
+    (tag (tag-name node))
     (element-segment (elem-name node))
     (data-segment (data-name node))))
 
@@ -1061,6 +1121,7 @@ second NEW of that name stays a duplicate."
           (table (add :table field))
           (memory (add :memory field))
           (global (add :global field))
+          (tag (add :tag field))
           (element-segment (add :elem field))
           (data-segment (add :data field)))))
     spaces))

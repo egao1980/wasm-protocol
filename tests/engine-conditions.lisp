@@ -112,3 +112,25 @@
     (ok (eq 'snapshot-instance (wasm-not-supported-operation c)))
     (ok (eq :snapshot (wasm-not-supported-capability c)))
     (ok (starts-with "This engine does not support snapshot-instance" (princ-to-string c)))))
+
+;;; WebAssembly 3.0 slice 4 (wasm-protocol#33): uncaught exceptions.
+
+(deftest exception-condition
+  (ok (subtypep 'wasm-exception 'wasm-error))
+  (ok (subtypep 'wasm-exception 'error))
+  (ng (subtypep 'wasm-exception 'wasm-trap) "an uncaught exception is not a trap")
+  (let* ((tag (make-host-tag (list (make-val-type :i32) (make-val-type :f64))))
+         (object (make-exception-object tag (list 7 1.5d0)))
+         (module (module-of "(module (tag $e (param i32 f64)) (func $f unreachable))"))
+         (func (first (module-funcs module)))
+         (c (make-condition 'wasm-exception :object object :instance :some-instance :field func
+                                            :index (make-idx 0 :name "f")
+                                            :instruction (first (func-body func)) :path '(:body 0))))
+    (ok (eq object (wasm-exception-object c)))
+    (ok (eq tag (wasm-exception-tag c)) "the object's tag")
+    (ok (equalp (list 7 (f64 #x3FF8000000000000)) (wasm-exception-values c)) "the object's values")
+    (ok (starts-with "uncaught exception" (princ-to-string c)) "the report")
+    (ok (search "7" (princ-to-string c)) "the report shows the values"))
+  (let ((c (make-condition 'wasm-exception
+                           :object (make-exception-object (make-host-tag '()) '()))))
+    (ok (starts-with "uncaught exception" (princ-to-string c)) "where is optional")))

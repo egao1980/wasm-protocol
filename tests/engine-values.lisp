@@ -136,3 +136,50 @@
   (let ((object (list 1)))
     (ok (wasm-value-equal object object))
     (ng (wasm-value-equal object (list 1)) "references by EQL")))
+
+;;; WebAssembly 3.0 slice 4 (wasm-protocol#33): tags and exception objects.
+
+(defun exnref-type ()
+  "exnref, as the reader gives it for a param."
+  (cdr (first (type-use-params
+               (func-type-use (first (module-funcs (module-of "(module (func (param exnref)))"))))))))
+
+(deftest host-tags
+  (let ((tag (make-host-tag (list (make-val-type :i32) (make-val-type :f32))))
+        (empty (make-host-tag '())))
+    (ok (typep tag 'tag-extern))
+    (ok (typep tag 'wasm-extern))
+    (ok (eq :tag (extern-kind tag)) "extern-kind :tag")
+    (ok (typep (extern-type tag) 'func-type) "extern-type: the tag's func-type")
+    (ok (equal '(:i32 :f32) (first (type-signature (extern-type tag)))))
+    (ok (null (func-type-results (extern-type tag))) "no results")
+    (ok (null (func-type-params (extern-type empty))))
+    (ng (eq empty (make-host-tag '())) "each call makes a fresh tag")))
+
+(deftest exception-objects
+  (let* ((tag (make-host-tag (list (make-val-type :i32) (make-val-type :f64))))
+         (object (make-exception-object tag (list #xFFFFFFFF 2))))
+    (ok (typep object 'exception-object))
+    (ok (eq tag (exception-object-tag object)))
+    (ok (equalp (list -1 (f64 #x4000000000000000)) (exception-object-values object))
+        "values converted against the tag's params, as invoke gives them")
+    (ok (typep (caught (make-exception-object tag '(1))) 'wasm-value-error) "arity")
+    (ok (typep (caught (make-exception-object tag '(1.5 2))) 'wasm-value-error) "type")
+    (ok (eq object (to-wasm-value object (exnref-type))) "an exception object is an exnref")
+    (ok (eq :null (to-wasm-value :null (exnref-type))))
+    (ok (typep (caught (to-wasm-value 5 (exnref-type))) 'wasm-value-error))
+    (ok (typep (caught (to-wasm-value (make-host-tag '()) (exnref-type))) 'wasm-value-error)
+        "a tag is not an exnref")))
+
+(deftest throw-exception-from-lisp
+  (let* ((tag (make-host-tag (list (make-val-type :i32))))
+         (seen nil)
+         (c (caught (handler-bind ((wasm-exception (lambda (c) (setf seen c))))
+                      (throw-exception tag 42)))))
+    (ok (typep c 'wasm-exception) "signalled with ERROR")
+    (ok (eq c seen))
+    (when (typep c 'wasm-exception)
+      (ok (eq tag (wasm-exception-tag c)))
+      (ok (equal '(42) (wasm-exception-values c)))
+      (ok (typep (wasm-exception-object c) 'exception-object)))
+    (ok (typep (caught (throw-exception tag)) 'wasm-value-error) "values checked against the params")))

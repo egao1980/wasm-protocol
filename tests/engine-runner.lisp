@@ -96,6 +96,30 @@
     (ok (eql 1 (wast-report-passed report :assert-return)) "REGISTRY modules are importable")
     (ok (starts-with "print_i32" (get-output-stream-string output)) "spectest prints to OUTPUT")))
 
+(deftest runner-assert-exception
+  (let* ((tag (make-host-tag '()))
+         (provider (inst "(module (import `h` `boom` (func $b)) (import `h` `fine` (func $f))
+                                  (export `boom` (func $b)) (export `fine` (func $f)))"
+                         :imports `(("h" . (("boom" . ,(host '() '() (lambda () (throw-exception tag))))
+                                            ("fine" . ,(host '() '() (lambda () (values)))))))))
+         (report (run-wast (w "(module (import `extra` `boom` (func $b)) (import `extra` `fine` (func $f))
+  (func (export `throws`) (call $b))
+  (func (export `returns`) (call $f))
+  (func (export `traps`) unreachable))
+(assert_exception (invoke `throws`))
+(assert_exception (invoke `returns`))
+(assert_exception (invoke `traps`))
+(assert_trap (invoke `throws`) `unreachable`)")
+                           (runner-engine)
+                           :registry `(("extra" . ,provider)))))
+    (ok (equal '(:module :assert-exception :assert-trap) (wast-report-kinds report)))
+    (ok (eql 1 (wast-report-passed report :assert-exception)) "passes when the action signals wasm-exception")
+    (ok (eql 3 (wast-report-total report :assert-exception)))
+    (ok (eql 0 (wast-report-passed report :assert-trap)) "assert_trap does not accept an exception")
+    (ok (equal '(6 7 8) (mapcar #'wast-failure-line (wast-report-failures report)))
+        "no exception, a trap, and an exception for assert_trap fail")
+    (ok (search "assert_exception 1/3" (wast-report-summary report)))))
+
 (deftest runner-files
   (let ((reports (run-wast-files (list (engine-fixture "all-kinds.wast")
                                        (engine-fixture "second.wast"))

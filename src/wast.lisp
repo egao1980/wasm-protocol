@@ -5,6 +5,7 @@
 (defparameter *wast-commands*
   '(("module" . :module) ("register" . :register) ("invoke" . :invoke) ("get" . :get)
     ("assert_return" . :assert-return) ("assert_trap" . :assert-trap)
+    ("assert_exception" . :assert-exception)
     ("assert_exhaustion" . :assert-exhaustion) ("assert_malformed" . :assert-malformed)
     ("assert_invalid" . :assert-invalid) ("assert_unlinkable" . :assert-unlinkable)
     ("assert_uninstantiable" . :assert-uninstantiable)))
@@ -12,7 +13,9 @@
 (defun parse-wast-module (group)
   "Values: module (or NIL), form, source octets and $id of the (module ...) GROUP,
 then its variant (NIL, :definition or :instance) and, for (module instance $I $M),
-the $M name. A definition reads as a module; an instance has no module."
+the $M name. A definition reads as a module; its $id names the definition in the
+script, not the module (no module name, as the wat crate). An instance has no
+module."
   (let* ((*pending* '())
          (c (enter group))
          (variant (cond ((kw-p (cpeek c) "definition") (cnext c) :definition)
@@ -30,7 +33,8 @@ the $M name. A definition reads as a module; an instance has no module."
                    (expect-end c)
                    (values nil (if (string= (tok-text next) "binary") :binary :quote)
                            octets (id-name id) variant)))
-                (t (values (parse-module-body c id '()) :text nil (id-name id) variant)))))))
+                (t (values (parse-module-body c (and (not (eq variant :definition)) id) '())
+                           :text nil (id-name id) variant)))))))
 
 (defun parse-action (group)
   (let* ((c (group-cursor group))
@@ -102,6 +106,8 @@ the $M name. A definition reads as a module; an instance has no module."
          (let ((g (expect-group c)))
            (if (head-p g "module") (module-from g) (action-from g)))
          (set-slot 'message (expect-name c)))
+        (:assert-exception
+         (action-from (expect-group c)))
         (:assert-exhaustion
          (action-from (expect-group c))
          (set-slot 'message (expect-name c)))

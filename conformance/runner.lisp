@@ -164,6 +164,15 @@ kind still takes its place in the order of first appearance."
          t)
         (t (values nil (reason-text condition)))))
 
+(defun invalid-message-prefix (text)
+  "The part of the spec's assert_invalid TEXT a validator message must start with:
+\"type mismatch\" for \"type mismatch: <operand detail>\" (the reference
+interpreter's detail is not part of the message), else TEXT."
+  (let ((cut (and (stringp text) (search ": " text))))
+    (if (and cut (prefixp "type mismatch" text))
+        (subseq text 0 cut)
+        text)))
+
 (defun run-command (run command)
   "Run COMMAND. Values: passed-p and a reason when it fails."
   (let ((engine (wast-run-engine run))
@@ -225,6 +234,11 @@ kind still takes its place in the order of first appearance."
                                           #'action
                                           #'instantiate-module))
                            'wasm-trap #'wasm-trap-message message))
+        (:assert-exception
+         (let ((c (signalled #'action)))
+           (cond ((typep c 'wasm-exception) t)
+                 ((null c) (values nil "expected an uncaught exception, got none"))
+                 (t (values nil (reason-text c))))))
         (:assert-exhaustion
          (expect-condition (signalled #'action)
                            'wasm-call-stack-exhausted #'wasm-trap-message message))
@@ -236,7 +250,8 @@ kind still takes its place in the order of first appearance."
                            'wasm-link-error #'wasm-link-error-message message))
         (:assert-invalid
          (expect-condition (signalled (lambda () (validate-module (command-module command))))
-                           'wasm-validation-error #'wasm-validation-error-message message))
+                           'wasm-validation-error #'wasm-validation-error-message
+                           (invalid-message-prefix message)))
         (:assert-malformed
          (let ((c (signalled (lambda ()
                                (ecase (wast-command-module-form command)

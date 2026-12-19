@@ -42,11 +42,13 @@ designators such as '((:i32 :i32) (:i32))."
   (mapcar #'to-wasm-value results types))
 
 (defmethod call-function ((function host-function) args &key fuel max-depth)
-  "Call the host function. A Lisp error that is not a trap, host error or
-not-supported is signalled again as wasm-host-error from a handler of the
-original (its restarts stay live), with :CALL *CURRENT-CALL* and the restarts
-USE-VALUE (a list of results) and RETRY-INSTRUCTION (call the host function
-again). Results are converted against the result types outside the handler."
+  "Call the host function. A Lisp error that is not a trap, uncaught exception,
+host error or not-supported is signalled again as wasm-host-error from a handler
+of the original (its restarts stay live), with :CALL *CURRENT-CALL* and the
+restarts USE-VALUE (a list of results) and RETRY-INSTRUCTION (call the host
+function again). A wasm-exception passes through as it is, so a wasm try_table
+above can catch it. Results are converted against the result types outside the
+handler."
   (declare (ignore fuel max-depth))
   (convert-host-results
    (block call
@@ -54,7 +56,7 @@ again). Results are converted against the result types outside the handler."
        (block attempt
          (handler-bind
              ((error (lambda (c)
-                       (unless (typep c '(or wasm-trap wasm-host-error wasm-not-supported))
+                       (unless (typep c '(or wasm-trap wasm-exception wasm-host-error wasm-not-supported))
                          (restart-case (error 'wasm-host-error :cause c :function function
                                                                :arguments args
                                                                :call *current-call*)
@@ -71,3 +73,42 @@ again). Results are converted against the result types outside the handler."
            (return-from call
              (multiple-value-list (apply (host-function-function function) args)))))))
    (func-type-results (host-function-type function))))
+
+;;; Tags and exceptions (3.0 slice 4)
+
+(defun make-host-tag (params &key name)
+  "A fresh tag-extern whose type has PARAMS (val-types, as MAKE-VAL-TYPE gives
+them, or their designators) and no results. NAME (\"e\" for $e) is used in
+reports. Each call makes a new tag: tags compare with EQ."
+  (make-instance 'tag-extern
+                 :type (make-instance 'func-type
+                                      :params (mapcar (lambda (d) (cons nil (designator-val-type d)))
+                                                      params)
+                                      :results '())
+                 :name name))
+
+(defmethod extern-type ((tag tag-extern))
+  (let ((type (tag-extern-func-type tag)))
+    (make-instance 'func-type :params (copy-list (func-type-params type)) :results '())))
+
+(defun make-exception-object (tag values)
+  "An exception-object of TAG (a tag-extern) with VALUES converted against the
+tag's params by TO-WASM-VALUE. Signals wasm-value-error for a wrong number of
+values or a value that does not fit."
+  (unless (typep tag 'tag-extern)
+    (error 'wasm-value-error :message "type mismatch: not a tag" :value tag))
+  (let ((params (mapcar #'cdr (func-type-params (extern-type tag)))))
+    (unless (and (listp values) (= (length values) (length params)))
+      (error 'wasm-value-error
+             :value values
+             :message (format nil "arity mismatch: ~D value~:P, expected ~D"
+                              (if (listp values) (length values) 0) (length params))))
+    (make-instance 'exception-object :tag tag
+                                     :values (mapcar #'to-wasm-value values params))))
+
+(defun throw-exception (tag &rest values)
+  "Signal, with ERROR, a wasm-exception of a new exception-object of TAG and
+VALUES (from Lisp: a host function, say). Values that do not fit TAG's params
+signal wasm-value-error first."
+  (error 'wasm-exception :object (make-exception-object tag values)
+                         :call *current-call*))

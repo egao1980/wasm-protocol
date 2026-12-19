@@ -4,33 +4,44 @@ test-system: wasm-protocol/tests
 brief: ../lane-cl-stack-wasm-3/docs/capabilities/wasm.md
 ---
 
-# WebAssembly 3.0, slice 3: typed function references (wasm-protocol#32)
+# WebAssembly 3.0, slice 4: exceptions (wasm-protocol#33)
 
-Implement the brief's section "WebAssembly 3.0, slice 3: typed function
-references" in wasm-protocol (part of #4, epic cl-stack#946):
+Implement the brief's section "WebAssembly 3.0, slice 4: exceptions" in
+wasm-protocol (part of #4, epic cl-stack#946):
 
-- Model: `ref-type-heap-type` `:func`, `:extern` or an `idx`; new `table-init`
-  slot (exported), NIL = null.
-- WAT reader and printer: `(ref null? ht)` value types, table init
-  expressions, `call_ref`, `return_call_ref`, `ref.as_non_null`, `br_on_null`,
-  `br_on_non_null`, `ref.null $t`; `funcref` / `externref` printed for the
-  nullable abstract types.
-- Binary reader and writer: 0x63 / 0x64 + s33 heap type, short 0x70 / 0x6F,
-  table 0x40 0x00 form, opcodes 0x14 0x15 0xD4 0xD5 0xD6.
-- Validator: subtyping, `ref.func` typed non-null, non-defaultable locals
-  (`"uninitialized local"`), non-null tables need init, the new instructions,
-  `"unknown type"` for bad heap type indices.
-- Engine protocol: traps `wasm-null-reference`, `wasm-null-function-reference`
-  (exported, under `wasm-trap`); import matching with subtyping; snapshots keep
-  table init expressions.
+- Model: field class `tag` (`tag-name`, `tag-type-use`), `module-tags`;
+  imports and exports of kind `:tag` (an imported tag's description is a `tag`
+  node, as for the other kinds, so its `$name` survives); heap type `:exn`.
+  Instructions `throw` (tag-idx), `throw_ref`, `try_table` (args: one list of
+  catch clauses `(:catch t l)`, `(:catch_ref t l)`, `(:catch_all l)`,
+  `(:catch_all_ref l)`). New symbols exported.
+- WAT reader and printer: `tag` fields, imports, exports; `exnref`,
+  `(ref null? exn)`; `throw`, `throw_ref`, `try_table` flat and folded.
+  Legacy `try` / `catch` / `delegate` / `rethrow` stay malformed.
+- Binary reader and writer: tag section 13 (between memory and global), import
+  / export kind 0x04, `exnref` 0x69, opcodes 0x08 0x0A 0x1F and catch
+  encodings 0x00-0x03; name section subsection 11 (tag names, imports first).
+- Validator: `"non-empty tag result type"`, `"unknown tag"`, throw / throw_ref
+  typing and unreachable, try_table catch label typing.
+- Engine protocol: `wasm-exception` (under `wasm-error`, not a trap; readers
+  `wasm-exception-object` / `-tag` / `-values`, report "uncaught exception
+  ..."), `tag-extern` (`extern-kind` `:tag`), `make-host-tag`,
+  `exception-object` / `make-exception-object` / `exception-object-tag` /
+  `exception-object-values`, `throw-exception`; exnref values in
+  `to-wasm-value`; host functions pass `wasm-exception` through unwrapped.
+- `.wast`: `assert_exception` (kind `:assert-exception`); the conformance
+  runner passes it when the action signals `wasm-exception`.
 
-Acceptance: `tests/spec-3.lisp` over the 81 frozen wg-3.0 files (13 new),
-`tests/typed-refs.lisp`, the new rows in `tests/engine-conditions.lisp`, the
+Acceptance: `tests/spec-3.lisp` over the 87 frozen wg-3.0 files (6 new;
+`exceptions/tag.wast` is not among them, it needs slice 6's rec groups),
+`tests/exceptions.lisp`, the new engine-tests (`exception-condition`,
+`host-tags`, `exception-objects`, `throw-exception-from-lisp`,
+`exceptions-pass-through-host-functions`, `runner-assert-exception`), the
 counts in `tests/engine-runner-3.lisp` / `tests/engine-runner-spec.lisp`.
 Every existing test stays green.
 
 Do not edit `tests/` (fixtures included), this file or the brief. Version bump
-to 0.10.0 in the .asd and the README status line are part of the work.
+to 0.11.0 in the .asd and the README status line are part of the work.
 Lisp files: lisp-mcp edits only (mcp__lisp-code__*), live image through
 mcp__lisp-image__* with a connection named after your step; disconnect it
 (kill) when you finish.

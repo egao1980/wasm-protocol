@@ -60,6 +60,9 @@ address operand (the address type of the instruction's memory)."
   (add-op "return_call_ref" :type nil nil)
   (add-op "br_on_null" :label 1 nil)
   (add-op "br_on_non_null" :label 1 nil)
+  (add-op "throw" :tag nil nil)
+  (add-op "throw_ref" :none 1 nil)
+  (add-op "try_table" :try-table nil nil)
   ;; references
   (add-op "ref.null" :heap-type 0 1)
   (add-op "ref.is_null" :none 1 1)
@@ -161,16 +164,16 @@ address operand (the address type of the instruction's memory)."
 
 (defparameter *val-types*
   '(("i32" . :i32) ("i64" . :i64) ("f32" . :f32) ("f64" . :f64)
-    ("funcref" . :funcref) ("externref" . :externref)))
+    ("funcref" . :funcref) ("externref" . :externref) ("exnref" . :exnref)))
 
-(defparameter *heap-types* '(("func" . :func) ("extern" . :extern)))
+(defparameter *heap-types* '(("func" . :func) ("extern" . :extern) ("exn" . :exn)))
 
 (defparameter *field-keywords*
-  '("type" "import" "func" "table" "memory" "global" "export" "start" "elem" "data"))
+  '("type" "import" "func" "table" "memory" "global" "tag" "export" "start" "elem" "data"))
 
 (defparameter *section-names*
   '(("type" . :type) ("import" . :import) ("func" . :func) ("table" . :table)
-    ("memory" . :memory) ("global" . :global) ("export" . :export)
+    ("memory" . :memory) ("tag" . :tag) ("global" . :global) ("export" . :export)
     ("start" . :start) ("elem" . :elem) ("code" . :code) ("data" . :data)
     ("datacount" . :datacount)))
 

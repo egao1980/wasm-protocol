@@ -66,6 +66,7 @@ validator's bottom."
     (ref-type (let ((heap (ref-type-heap-type type)))
                 (cond ((and (ref-type-nullable type) (eq heap :func)) "funcref")
                       ((and (ref-type-nullable type) (eq heap :extern)) "externref")
+                      ((and (ref-type-nullable type) (eq heap :exn)) "exnref")
                       (t (format nil "(ref~:[~; null~] ~A)" (ref-type-nullable type)
                                  (heap-type-text heap))))))))
 
@@ -76,7 +77,11 @@ validator's bottom."
                   params)))
 
 (defun results-text (results)
-  (format nil "~{ (result ~A)~}" (mapcar #'vt-text results)))
+  "Text of RESULTS with a leading space: one (result ...) group, or the empty
+string."
+  (if results
+      (format nil " (result~{ ~A~})" (mapcar #'vt-text results))
+      ""))
 
 (defun type-use-text (use)
   "Text of USE with a leading space, or the empty string."
@@ -141,16 +146,22 @@ validator's bottom."
         (t (dolist (arg args)
              (when (typep arg 'idx) (format s " ~A" (idx-text arg)))))))))
 
+(defun catch-text (clause)
+  "Text of try_table catch CLAUSE, e.g. (catch $e $l)."
+  (format nil "(~(~A~)~{ ~A~})" (first clause) (mapcar #'idx-text (rest clause))))
+
 (defun block-header (insn)
-  (format nil "~A~A~A" (op-name (instruction-op insn))
+  (format nil "~A~A~A~{ ~A~}" (op-name (instruction-op insn))
           (name-part (instruction-label insn))
           (let ((bt (instruction-block-type insn)))
-            (if bt (type-use-text bt) ""))))
+            (if bt (type-use-text bt) ""))
+          (when (eq (instruction-op insn) :try_table)
+            (mapcar #'catch-text (first (instruction-args insn))))))
 
 (defun print-flat (insn)
   (emit-comments (node-comments insn))
   (case (instruction-op insn)
-    ((:block :loop)
+    ((:block :loop :try_table)
      (emit-line "~A" (block-header insn))
      (indented
        (mapc #'print-flat (instruction-body insn))
@@ -180,8 +191,9 @@ validator's bottom."
   (let* ((op (instruction-op insn))
          (info (op-info-of op)))
     (case op
-      ((:block :loop)
-       (values nil (length (type-use-results (instruction-block-type insn)))))
+      ((:block :loop :try_table)
+       (let ((bt (instruction-block-type insn)))
+         (values nil (if bt (length (type-use-results bt)) 0))))
       (:if (values 1 (length (type-use-results (instruction-block-type insn)))))
       ((:call :return_call)
        (let* ((index (idx-value (first (instruction-args insn))))
@@ -214,7 +226,7 @@ operands, so unfolding the trees gives INSTRS back in order."
   (let ((insn (tree-insn tree)))
     (emit-comments (node-comments insn))
     (case (instruction-op insn)
-      ((:block :loop)
+      ((:block :loop :try_table)
        (emit-line "(~A" (block-header insn))
        (indented
          (print-folded-seq (instruction-body insn))
@@ -263,7 +275,9 @@ operands, so unfolding the trees gives INSTRS back in order."
     (memory (format nil "(memory~A ~A)" (name-part (memory-name desc))
                     (limits-text (memory-limits desc))))
     (global (format nil "(global~A ~A)" (name-part (global-name desc))
-                    (global-type-text desc)))))
+                    (global-type-text desc)))
+    (tag (format nil "(tag~A~A)" (name-part (tag-name desc))
+                 (type-use-text (tag-type-use desc))))))
 
 (defmethod print-field ((node type-def))
   (let ((sig (type-def-type node)))
@@ -296,6 +310,10 @@ operands, so unfolding the trees gives INSTRS back in order."
                           (global-type-text node))
              (when (global-init node)
                (lambda () (print-instrs (global-init node))))))
+
+(defmethod print-field ((node tag))
+  (emit-node node (format nil "tag~A~A" (name-part (tag-name node))
+                          (type-use-text (tag-type-use node)))))
 
 (defmethod print-field ((node wasm-import))
   (emit-node node (format nil "import ~A ~A ~A" (name-text (import-module node))
