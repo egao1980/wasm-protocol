@@ -68,13 +68,22 @@
       (t (binary-error cur start "malformed reference type")))))
 
 (defun in-limits (cur)
+  "Limits: a flag of *LIMITS-FLAGS*, then u64 bounds; i32 bounds above 2^32-1
+are too large."
   (let* ((start (bin-cur-pos cur))
-         (flag (in-u8 cur)))
-    (case flag
-      (0 (make-instance 'limits :minimum (in-u32 cur)))
-      (1 (let ((minimum (in-u32 cur)))
-           (make-instance 'limits :minimum minimum :maximum (in-u32 cur))))
-      (t (binary-error cur start "malformed limits flags")))))
+         (row (rest (assoc (in-u8 cur) *limits-flags*))))
+    (unless row (binary-error cur start "malformed limits flags"))
+    (destructuring-bind (address-type has-max) row
+      (flet ((bound ()
+               (let* ((at (bin-cur-pos cur))
+                      (n (in-u64 cur)))
+                 (when (and (eq address-type :i32) (> n #xFFFFFFFF))
+                   (binary-error cur at "integer too large"))
+                 n)))
+        (let* ((minimum (bound))
+               (maximum (and has-max (bound))))
+          (make-instance 'limits :minimum minimum :maximum maximum
+                                 :address-type address-type))))))
 
 (defun in-mutability (cur)
   (let* ((start (bin-cur-pos cur))
@@ -100,11 +109,6 @@
 
 ;;; Instructions
 
-(defun in-zero-byte (cur)
-  (let ((start (bin-cur-pos cur)))
-    (unless (zerop (in-u8 cur))
-      (binary-error cur start "zero byte expected"))))
-
 (defun in-block-type (cur)
   (let ((byte (peek-u8 cur))
         (start (bin-cur-pos cur)))
@@ -118,13 +122,35 @@
              (when (minusp index) (binary-error cur start "malformed block type"))
              (type-use-for index))))))
 
-(defun in-memarg (cur)
+(defun in-memory-size-idx (cur)
+  "The memory index of memory.size / memory.grow / memory.fill. A non-zero index
+past the module's memories is malformed here, as the 2.0 suite has the old
+reserved byte (binary.wast 125, 223); 3.0 makes it invalid (\"unknown memory\").
+Index 0 without a memory is left to the validator."
   (let* ((start (bin-cur-pos cur))
-         (align (in-u32 cur)))
-    (when (>= align 32) (binary-error cur start "malformed memop flags"))
-    (let ((offset (in-u32 cur)))
-      (make-instance 'memarg :offset offset :align (ash 1 align)
-                             :memory (new-idx 0 :memory)))))
+         (x (in-u32 cur))
+         (count (+ (count :memory (rs-imports *rs*) :key #'import-kind)
+                   (length (rs-memories *rs*)))))
+    (when (and (plusp x) (>= x count))
+      (binary-error cur start "unknown memory ~D" x))
+    (new-idx x :memory)))
+
+(defun in-memarg (cur)
+  "Flags (bit 6: a memory index follows; low bits: log2 alignment), the memory
+index, then a u64 offset. Bit 6 with memory index 0 is not canonical and stays
+malformed, as the 2.0 suite has it."
+  (let* ((start (bin-cur-pos cur))
+         (flags (in-u32 cur))
+         (align (ldb (byte 6 0) flags)))
+    (when (or (>= flags #x80) (>= align 32))
+      (binary-error cur start "malformed memop flags"))
+    (let ((memory (if (logbitp 6 flags)
+                      (let ((x (in-u32 cur)))
+                        (when (zerop x) (binary-error cur start "malformed memop flags"))
+                        x)
+                      0)))
+      (make-instance 'memarg :offset (in-u64 cur) :align (ash 1 align)
+                             :memory (new-idx memory :memory)))))
 
 (defun label-idx (cur stack)
   (let ((depth (in-u32 cur)))
@@ -159,13 +185,12 @@
                    (list dst (new-idx (in-u32 cur) :table))))
     (:table-init (let ((elem (new-idx (in-u32 cur) :elem)))
                    (list (new-idx (in-u32 cur) :table) elem)))
-    (:memory (in-zero-byte cur) (list (new-idx 0 :memory)))
-    (:memory-copy (in-zero-byte cur) (in-zero-byte cur)
-     (list (new-idx 0 :memory) (new-idx 0 :memory)))
+    (:memory (list (in-memory-size-idx cur)))
+    (:memory-copy (let ((dst (new-idx (in-u32 cur) :memory)))
+                    (list dst (new-idx (in-u32 cur) :memory))))
     (:memory-init (note-data-count-use start)
-     (let ((data (new-idx (in-u32 cur) :data)))
-       (in-zero-byte cur)
-       (list (new-idx 0 :memory) data)))
+                  (let ((data (new-idx (in-u32 cur) :data)))
+                    (list (new-idx (in-u32 cur) :memory) data)))
     (:i32 (list (in-leb cur 32 t)))
     (:i64 (list (in-leb cur 64 t)))
     (:f32 (list (in-fixed cur 4)))

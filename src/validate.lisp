@@ -53,11 +53,18 @@
         (invalid ctx "size minimum must not be greater than maximum" nil)))))
 
 (defun check-table-type (ctx table)
-  (check-limits ctx (table-limits table) #xFFFFFFFF "table size must be at most 2^32-1"))
+  (let ((limits (table-limits table)))
+    (if (eq (limits-address-type limits) :i64)
+        (check-limits ctx limits #xFFFFFFFFFFFFFFFF "table size must be at most 2^64-1")
+        (check-limits ctx limits #xFFFFFFFF "table size must be at most 2^32-1"))))
 
 (defun check-memory-type (ctx memory)
-  (check-limits ctx (memory-limits memory) 65536
-                "memory size must be at most 65536 pages (4GiB)"))
+  (let ((limits (memory-limits memory)))
+    (if (eq (limits-address-type limits) :i64)
+        (check-limits ctx limits (expt 2 48)
+                      "memory size must be at most 2^48 pages (256TiB)")
+        (check-limits ctx limits 65536
+                      "memory size must be at most 65536 pages (4GiB)"))))
 
 (defparameter *import-kind-classes*
   '((:func . func) (:table . table) (:memory . memory) (:global . global)))
@@ -155,10 +162,6 @@
     (wasm-export . check-export))
   "Field class -> check, in the order of the reference interpreter (valid.ml).")
 
-(defun memory-holder-p (field)
-  (or (typep field 'memory)
-      (and (typep field 'wasm-import) (eq (import-kind field) :memory))))
-
 (defun call-guarded (ctx field skipped function)
   "Call FUNCTION on CTX, FIELD and the mode under the SKIP-FIELD restart."
   (setf (vctx-field ctx) field
@@ -170,33 +173,21 @@
   (setf (vctx-field ctx) nil
         (vctx-frames ctx) '()))
 
-(defun check-memory-count (ctx fields mode skipped)
-  "2.0: at most one memory. The error names the second memory (module) or the
-new memory (fields)."
-  (let ((holders (remove-if-not #'memory-holder-p (vctx-fields ctx))))
-    (when (rest holders)
-      (dolist (field (if (eq mode :module)
-                         (list (second holders))
-                         (remove-if-not #'memory-holder-p fields)))
-        (when (member field fields :test #'eq)
-          (call-guarded ctx field skipped
-                        (lambda () (invalid ctx "multiple memories" nil))))))))
-
 (defun check-fields (ctx fields mode)
   (let ((skipped (make-hash-table :test 'eq)))
     (loop for (class . check) in *phases*
           do (dolist (field fields)
                (when (and (typep field class) (not (gethash field skipped)))
                  (call-guarded ctx field skipped
-                               (lambda () (funcall check ctx field mode))))))
-    (check-memory-count ctx fields mode skipped)))
+                               (lambda () (funcall check ctx field mode))))))))
 
 ;;; Entry points
 
 (defun validate-module (module)
-  "Validate MODULE (WebAssembly 2.0 without SIMD). Returns MODULE, or signals
-WASM-VALIDATION-ERROR for the first error, in the reference interpreter's order.
-A handler that invokes SKIP-FIELD goes on with the next field."
+  "Validate MODULE (WebAssembly 2.0 without SIMD, plus the 3.0 multiple memories,
+memory64 and table64). Returns MODULE, or signals WASM-VALIDATION-ERROR for the
+first error, in the reference interpreter's order. A handler that invokes
+SKIP-FIELD goes on with the next field."
   (check-type module wasm-module)
   (let ((fields (module-fields module)))
     (check-fields (make-context fields module) fields :module)

@@ -7,7 +7,9 @@
   ((name :initarg :name :reader wast-report-name)
    (counts :initform '() :accessor report-counts
            :documentation "((kind passed . total) ...), kinds in order of first appearance.")
-   (failures :initform '() :accessor report-failures-reversed))
+   (failures :initform '() :accessor report-failures-reversed)
+   (skipped :initform '() :accessor report-skipped-reversed
+            :documentation "(line kind reason) of the superseded commands, newest first."))
   (:documentation "The outcome of one .wast script."))
 
 (defclass wast-failure ()
@@ -30,16 +32,31 @@
   "The failures of REPORT, in script order."
   (reverse (report-failures-reversed report)))
 
+(defun wast-report-skipped (report)
+  "(line kind reason) of each command REPORT skipped as superseded by
+WebAssembly 3.0, in script order. Skipped commands count in no total."
+  (reverse (report-skipped-reversed report)))
+
+(defun kind-entry (report kind)
+  "REPORT's (kind passed . total) entry of KIND, added at the end when new."
+  (or (assoc kind (report-counts report))
+      (let ((entry (list* kind 0 0)))
+        (setf (report-counts report) (append (report-counts report) (list entry)))
+        entry)))
+
 (defun record-command (report kind line passed reason)
-  (let ((entry (assoc kind (report-counts report))))
-    (unless entry
-      (setf entry (list* kind 0 0))
-      (setf (report-counts report) (append (report-counts report) (list entry))))
+  (let ((entry (kind-entry report kind)))
     (incf (cddr entry))
     (if passed
         (incf (cadr entry))
         (push (make-instance 'wast-failure :line line :kind kind :reason reason)
               (report-failures-reversed report)))))
+
+(defun record-skipped (report kind line reason)
+  "Note a superseded command: listed in the skipped, counted in no total. Its
+kind still takes its place in the order of first appearance."
+  (kind-entry report kind)
+  (push (list line kind reason) (report-skipped-reversed report)))
 
 (defun kind-word (kind)
   (substitute #\_ #\- (string-downcase (symbol-name kind))))
@@ -71,7 +88,9 @@
   spectest
   (current nil)
   (named '())
-  (registered '()))
+  (registered '())
+  (definitions '())
+  (last-definition nil))
 
 (defun run-imports (run)
   (append (wast-run-registered run)
@@ -161,6 +180,26 @@
            (setf (wast-run-current run) instance)
            (when id (push (cons id instance) (wast-run-named run)))
            t))
+        (:module-definition
+         (let ((module (command-module command))
+               (id (wast-command-module-name command)))
+           (validate-module module)
+           (setf (wast-run-last-definition run) module)
+           (when id (push (cons id module) (wast-run-definitions run)))
+           t))
+        (:module-instance
+         (setf (wast-run-current run) nil)
+         (let* ((name (wast-command-name command))
+                (module (if name
+                            (or (cdr (assoc name (wast-run-definitions run) :test #'string=))
+                                (error "unknown module definition $~A" name))
+                            (or (wast-run-last-definition run)
+                                (error "no module definition"))))
+                (instance (instantiate engine module :imports (run-imports run)))
+                (id (wast-command-module-name command)))
+           (setf (wast-run-current run) instance)
+           (when id (push (cons id instance) (wast-run-named run)))
+           t))
         (:register
          (push (cons (wast-command-name command)
                      (target-instance run (wast-command-module-name command)))
@@ -215,11 +254,15 @@
 (defun run-wast (source engine &key name registry output)
   "Run the .wast SOURCE (a pathname, script text or a list of wast-command) against
 ENGINE. REGISTRY: alist (name . instance) of more modules to import from. OUTPUT:
-stream for the spectest prints. Returns a wast-report; no condition escapes."
+stream for the spectest prints. A fixture file is named by its path relative to
+the wg-3.0 directory, or by its file name; the commands SPEC-SUPERSEDED-COMMANDS
+lists for it are skipped (see WAST-REPORT-SKIPPED). Returns a wast-report; no
+condition escapes."
   (let ((report (make-instance 'wast-report
                                :name (or name
-                                         (and (pathnamep source) (file-namestring source))
-                                         "wast"))))
+                                         (and (pathnamep source) (fixture-name source))
+                                         "wast")))
+        (superseded (and (pathnamep source) (spec-superseded-commands source))))
     (multiple-value-bind (commands read-error)
         (handler-case (source-commands source)
           (serious-condition (c) (values nil c)))
@@ -232,12 +275,19 @@ stream for the spectest prints. Returns a wast-report; no condition escapes."
                                     (handler-case (make-spectest engine :output output)
                                       (serious-condition () nil)))))
             (dolist (command commands)
-              (multiple-value-bind (passed reason)
-                  (handler-case (run-command run command)
-                    (serious-condition (c) (values nil (reason-text c))))
-                (record-command report (wast-command-kind command) (wast-command-line command)
-                                passed (or reason "failed")))))))
-    report))
+              (let ((skip (assoc (wast-command-line command) superseded)))
+                (if skip
+                    (record-skipped report (wast-command-kind command) (car skip) (cdr skip))
+                    (multiple-value-bind (passed reason)
+                        (handler-case (run-command run command)
+                          (serious-condition (c) (values nil (reason-text c))))
+                      (record-command report (wast-command-kind command)
+                                      (wast-command-line command)
+                                      passed (or reason "failed")))))))))
+    ;; Kinds seen only in skipped commands have no total: drop them.
+      (setf (report-counts report)
+            (remove-if #'zerop (report-counts report) :key #'cddr))
+      report))
 
 (defun run-wast-files (files engine &key registry output)
   "One wast-report per file of FILES."

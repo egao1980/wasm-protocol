@@ -170,12 +170,18 @@ Reads in bounded chunks."
     (when start (push (cons start last) stretches))
     (nreverse stretches)))
 
-(defun memory-data-segments (memory index octets)
+(defun offset-insn (address-type n)
+  "The constant offset N of a segment of a memory or table of ADDRESS-TYPE."
+  (if (eq address-type :i64)
+      (const-insn :i64.const (wasm-signed n 64))
+      (const-insn :i32.const (wasm-signed n 32))))
+
+(defun memory-data-segments (memory index octets address-type)
   (loop for (start . last) in (memory-stretches memory octets)
         collect (make-instance 'data-segment
                                :mode :active
                                :memory (make-idx index)
-                               :offset (list (const-insn :i32.const (wasm-signed start 32)))
+                               :offset (list (offset-insn address-type start))
                                :bytes (coerce (memory-read memory start (1+ (- last start)))
                                               '(simple-array (unsigned-byte 8) (*))))))
 
@@ -187,7 +193,7 @@ Reads in bounded chunks."
                (push (make-instance 'element-segment
                                     :mode :active
                                     :table (make-idx index)
-                                    :offset (list (const-insn :i32.const (wasm-signed run-start 32)))
+                                    :offset (list (offset-insn (limits-address-type (table-limits node)) run-start))
                                     :ref-type type
                                     :items (nreverse items))
                      segments))
@@ -232,7 +238,9 @@ Reads in bounded chunks."
          (incf global-k))
         (memory
          (let ((extern (instance-extern instance :memory memory-k)))
-           (push (list memory-k extern (memory-size extern)) memories)
+           (push (list memory-k extern (memory-size extern)
+                       (limits-address-type (memory-limits field)))
+                 memories)
            (push (copy-node field :limits (copy-node (memory-limits field)
                                                      :minimum (memory-size extern)))
                  fields))
@@ -261,6 +269,6 @@ Reads in bounded chunks."
         (t (push field fields))))
     (let ((elems (loop for (index extern node) in (reverse tables)
                        append (table-element-segments instance extern node index space)))
-          (datas (loop for (index extern pages) in (reverse memories)
-                       append (memory-data-segments extern index (* pages 65536)))))
+          (datas (loop for (index extern pages address-type) in (reverse memories)
+                                 append (memory-data-segments extern index (* pages 65536) address-type))))
       (copy-node module :fields (append (nreverse fields) datas elems)))))
