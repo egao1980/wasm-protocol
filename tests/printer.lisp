@@ -122,7 +122,9 @@
     (ok (equal '(:after :func) (custom-placement (second cs))))
     (ok (round-trip-p mod :folded))
     (ok (round-trip-p mod :flat)))
-  (ok (syntax-error-of (m "(module (@name `x`))"))))
+  (ok (null (module-fields (m "(module (@name `x`))")))
+      "WebAssembly 3.0 annotations are read and dropped (wg-3.0 annotations.wast)")
+  (ok (syntax-error-of (m "(module (@))")) "an annotation without an id is malformed"))
 
 (defparameter *kitchen-sink*
   "(module $sink

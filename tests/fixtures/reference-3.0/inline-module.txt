@@ -1,0 +1,2 @@
+# wasmtime 51.0.0 wat2wasm of spec-3.0/inline-module.wast: <line> <hex> | <line> refused <why>
+1 0061736d0100000001040160000003030200000503010000070501016600010a070202000b02000b

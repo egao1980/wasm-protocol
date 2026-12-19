@@ -39,7 +39,8 @@ comments included) in source order."
   (and (tok-p item) (member (tok-kind item) '(:lc :bc)) t))
 
 (defun classify-run (src start end strings others)
-  "Kind and text of the run SRC[START, END)."
+  "Kind and text of the run SRC[START, END). A `$` followed by exactly one
+string is :ID-STRING (its text the string without quotes, escapes not decoded)."
   (let ((c (char src start))
         (len (- end start)))
     (cond ((and (= strings 1) (not others) (char= c #\")
@@ -47,6 +48,10 @@ comments included) in source order."
                 ;; exactly one string and nothing around it
                 (= (scan-string-end src start) end))
            (values :str (subseq src (1+ start) (1- end))))
+          ((and (= strings 1) (not others) (char= c #\$) (> len 2)
+                (char= (char src (1+ start)) #\")
+                (eql (scan-string-end src (1+ start)) end))
+           (values :id-string (subseq src (+ start 2) (1- end))))
           ((or (plusp strings) others)
            (values :reserved (subseq src start end)))
           ((char= c #\$)
@@ -67,6 +72,25 @@ comments included) in source order."
                (cond ((char= c #\") (return (1+ k)))
                      ((char= c #\\) (incf k 2))
                      (t (incf k)))))))
+
+(defun annotation-id (src i)
+  "The id of the annotation whose `(@` starts at I: a run of idchars or a
+non-empty UTF-8 string, as a string; a WAT-SYNTAX-ERROR when it is empty."
+  (let ((start (+ i 2))
+        (n (length src)))
+    (flet ((empty () (syntax-error-at (cons nil nil) "empty annotation id")))
+      (cond ((>= start n) (empty))
+            ((char= (char src start) #\")
+             (let ((end (scan-string-end src start)))
+               (if (null end)
+                   nil                  ; the run reports the unterminated string
+                   (let* ((tok (make-tok :str (subseq src (1+ start) (1- end)) nil nil))
+                          (octets (string-bytes tok)))
+                     (when (zerop (length octets)) (empty))
+                     (octets-string octets tok)))))
+            ((idchar-p (char src start))
+             (subseq src start (or (position-if-not #'idchar-p src :start start) n)))
+            (t (empty))))))
 
 (defun lex (source)
   "Top-level items of SOURCE (a string): tokens and groups."
@@ -150,8 +174,17 @@ comments included) in source order."
                                   ((and (char= c #\;) (< (1+ j) n) (char= (char src (1+ j)) #\;))
                                    (return))
                                   ((idchar-p c) (incf j))
-                                  (t (setf others t) (incf j)))))
+                                  ((member c '(#\, #\; #\[ #\] #\{ #\}))
+                                   (setf others t) (incf j))
+                                  (t (fail j "illegal character")))))
                  (multiple-value-bind (kind text) (classify-run src start j strings others)
+                   (when (eq kind :id-string)
+                     (let* ((tok (make-tok :str text tok-line tok-col))
+                            (octets (string-bytes tok)))
+                       (when (zerop (length octets))
+                         (fail start "empty identifier"))
+                       (setf kind :id
+                             text (octets-string octets tok))))
                    (emit (make-tok kind text tok-line tok-col)))
                  (setf i j))))
       (loop while (< i n)
@@ -161,7 +194,20 @@ comments included) in source order."
                        ((char= c #\()
                         (if (and (< (1+ i) n) (char= (char src (1+ i)) #\;))
                             (block-comment)
-                            (let ((group (make-grp (make-tok :lp "(" line (col i)))))
+                            ;; (@id ...) is an annotation: lexed like a group, then dropped;
+                            ;; (@custom ...) stays, the parser reads it as a custom section
+                            (let* ((annotation-p (and (< (1+ i) n) (char= (char src (1+ i)) #\@)
+                                                      ;; inside an annotation, (@...) is just a group
+                                                      (notany (lambda (g) (and (grp-open g) (eq :annot (tok-kind (grp-open g)))))
+                                                              (cons top stack))))
+                                   (id (and annotation-p
+                                            (handler-case (annotation-id src i)
+                                              (wat-syntax-error (e)
+                                                (fail i (wat-syntax-error-message e))))))
+                                   (group (make-grp (make-tok (if (and annotation-p (not (equal id "custom")))
+                                                                  :annot
+                                                                  :lp)
+                                                              "(" line (col i)))))
                               (push top stack)
                               (setf top group)
                               (incf i))))
@@ -171,7 +217,8 @@ comments included) in source order."
                           (setf (grp-close group) (make-tok :rp ")" line (col i))
                                 (grp-items group) (nreverse (grp-items group))
                                 top (pop stack))
-                          (emit group))
+                          (unless (eq :annot (tok-kind (grp-open group)))
+                            (emit group)))
                         (incf i))
                        ((and (char= c #\;) (< (1+ i) n) (char= (char src (1+ i)) #\;))
                         (line-comment))

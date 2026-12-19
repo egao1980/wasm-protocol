@@ -38,9 +38,16 @@
 
 ;;; Text of small parts
 
+(defun id-text (name)
+  "The identifier for NAME: $name when every character is an idchar, else the
+quoted form $\"...\" (WebAssembly 3.0 text)."
+  (if (and (plusp (length name)) (every #'idchar-p name))
+      (format nil "$~A" name)
+      (format nil "$~A" (name-text name))))
+
 (defun idx-text (idx)
   (if (idx-name idx)
-      (format nil "$~A" (idx-name idx))
+      (id-text (idx-name idx))
       (format nil "~D" (idx-value idx))))
 
 (defun bytes-text (octets)
@@ -83,7 +90,7 @@ validator's bottom."
 (defun params-text (params)
   (format nil "~{~A~}"
           (mapcar (lambda (p)
-                    (format nil " (param~@[ $~A~] ~A)" (car p) (vt-text (cdr p))))
+                    (format nil " (param~@[ ~A~] ~A)" (and (car p) (id-text (car p))) (vt-text (cdr p))))
                   params)))
 
 (defun results-text (results)
@@ -112,7 +119,7 @@ string."
       (vt-text (global-val-type global))))
 
 (defun name-part (name)
-  (if name (format nil " $~A" name) ""))
+  (if name (format nil " ~A" (id-text name)) ""))
 
 ;;; Instructions
 
@@ -323,7 +330,7 @@ operands, so unfolding the trees gives INSTRS back in order."
                        (results-text (func-type-results comp))))
     (struct-type (format nil "(struct~{ ~A~})"
                          (mapcar (lambda (f)
-                                   (format nil "(field~@[ $~A~] ~A)" (field-type-name f)
+                                   (format nil "(field~@[ ~A~] ~A)" (and (field-type-name f) (id-text (field-type-name f)))
                                            (field-type-text f)))
                                  (struct-type-fields comp))))
     (array-type (format nil "(array ~A)" (field-type-text (array-type-field comp))))))
@@ -354,7 +361,7 @@ supertypes, else (sub final? idx* comptype)."
              (format nil "func~A~A~{~A~}" (name-part (func-name node))
                      (type-use-text (func-type-use node))
                      (mapcar (lambda (l)
-                               (format nil " (local~@[ $~A~] ~A)" (car l) (vt-text (cdr l))))
+                               (format nil " (local~@[ ~A~] ~A)" (and (car l) (id-text (car l))) (vt-text (cdr l))))
                              (func-locals node)))
              (when (func-body node)
                (lambda () (print-instrs (func-body node))))))

@@ -1078,7 +1078,7 @@ TYPE takes."
              (lambda (ctx insn)
                (let ((global (ctx-ref ctx :global (first (instruction-args insn)) insn)))
                  (unless (global-mutable global)
-                   (invalid ctx "global is immutable" insn))
+                   (invalid ctx "immutable global" insn))
                  (pop-operands ctx (list (global-val-type global)) insn))))
 
 (defun table-of (ctx insn &optional (n 0))
@@ -1182,10 +1182,13 @@ mul, and the GC allocations and conversions."
              (t (ctx-ref ctx :global (first (instruction-args insn)) insn)))))
     (t nil)))
 
-(defun check-const-expression (ctx instrs head type)
-  "INSTRS is a constant expression of TYPE. In 2.0 it sees only imported globals."
+(defun check-const-expression (ctx instrs head type
+                               &optional (globals (gethash :global (vctx-imported ctx) 0)))
+  "INSTRS is a constant expression of TYPE that sees the first GLOBALS globals
+(all of them when NIL). WebAssembly 3.0: a table's init sees the imported
+globals, a global's init those before it, element and data segments all."
   (let ((limit (vctx-global-limit ctx)))
-    (setf (vctx-global-limit ctx) (gethash :global (vctx-imported ctx) 0))
+    (setf (vctx-global-limit ctx) globals)
     (unwind-protect
          (progn
            (setf (vctx-frames ctx) (list (make-frame :func '() (list type) 0 head)))
