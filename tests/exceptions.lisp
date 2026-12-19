@@ -197,7 +197,7 @@
     (ok (equal "type mismatch" (msg "(func (throw_ref (i32.const 0)))")))
     (ok (null (msg "(func (result i32) (try_table (result i32) (i32.const 1)))")) "body as block")
     (ok (equal "type mismatch" (msg "(func (result i32) (try_table (result i32)))")))
-    (ok (null (msg "(func (block $l (result i32) (try_table (catch $e $l)) (unreachable)))"))
+    (ok (null (msg "(func (block $l (result i32) (try_table (catch $e $l)) (unreachable)) (drop))"))
         "catch: the tag's params")
     (ok (equal "type mismatch" (msg "(func (block $l (try_table (catch $e $l))))")))
     (ok (null (msg "(func (block $l (result i32 exnref) (try_table (catch_ref $e $l)) (unreachable)) (drop) (drop))"))

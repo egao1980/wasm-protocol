@@ -131,7 +131,12 @@ tail calls 2, typed function references 13, exceptions 6).")
           (handler-case
               (loop for c in (invalid-commands path)
                     for result = (refusal c)
-                    for expected = (wast-command-message c)
+                    for expected = (let ((m (wast-command-message c)))
+                                     ;; wg-3.0 throw.wast writes "type mismatch: instruction requires â¦": the
+                                     ;; detail is the reference interpreter's; compare its head.
+                                     (if (starts-with "type mismatch: " m)
+                                         "type mismatch"
+                                         m))
                     unless (and (validation-error-p result)
                                 (starts-with expected (wasm-validation-error-message result)))
                       collect (cons (wast-command-line c)
