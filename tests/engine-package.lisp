@@ -1,5 +1,6 @@
 (defpackage #:wasm-protocol/engine-tests
-  (:use #:cl #:rove #:wasm-protocol #:wasm-protocol/conformance))
+  (:use #:cl #:rove #:wasm-protocol #:wasm-protocol/conformance)
+  (:export #:test-engine #:test-instance))
 
 (in-package #:wasm-protocol/engine-tests)
 

@@ -228,6 +228,17 @@
    ;; redefinition
    #:engine-redefine-fields
    ;; type index space (#18)
-   #:module-type-space))
+   #:module-type-space
+   #:segment-dropped-p
+   #:use-null
+   #:wasm-snapshot-error
+   #:wasm-snapshot-error-instance
+   #:wasm-snapshot-error-message
+   #:wasm-call-running
+   #:wasm-call-running-calls
+   #:wasm-snapshot-value-error
+   #:wasm-snapshot-value-error-extern
+   #:wasm-snapshot-value-error-index
+   #:wasm-snapshot-value-error-value))
 
 (in-package #:wasm-protocol)
