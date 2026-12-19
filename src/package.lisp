@@ -239,6 +239,7 @@
    #:wasm-snapshot-value-error
    #:wasm-snapshot-value-error-extern
    #:wasm-snapshot-value-error-index
-   #:wasm-snapshot-value-error-value))
+   #:wasm-snapshot-value-error-value
+   #:split-wat-input))
 
 (in-package #:wasm-protocol)
