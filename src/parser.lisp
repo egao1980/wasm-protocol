@@ -13,6 +13,10 @@
 (defvar *def-pos* nil "Definition node -> its id token, for duplicate-id errors.")
 (defvar *wast* nil "True while reading .wast actions and results.")
 
+(defvar *wast-result* nil
+  "True while reading the results of an assert_return: v128 float lanes may be
+nan:canonical or nan:arithmetic.")
+
 (defvar *wide-offsets* '()
   "(memarg . token) of memargs read with an offset above 2^32-1, newest first:
 malformed when their memory turns out to be an i32 memory.")
@@ -576,6 +580,67 @@ the try_table."
           (t (or (parse-float-const text bits)
                  (syntax-error-at tok "f~D constant out of range or malformed: ~A" bits text))))))
 
+(defun parse-lane (c)
+  "A lane index (extract / replace lane, shuffle, lane loads and stores): an
+unsigned integer below 256; the validator checks the lane count."
+  (let ((item (cnext c)))
+    (unless (and (tok-p item) (eq (tok-kind item) :num))
+      (syntax-error-at (or item (cur-end c)) "unexpected token ~A: expected a lane index"
+                       (item-text item)))
+    (let ((n (parse-u32-text (tok-text item))))
+      (unless (and n (< n 256))
+        (syntax-error-at item "malformed lane index ~A" (tok-text item)))
+      n)))
+
+(defun parse-v128-float-lane (c bits)
+  (let* ((tok (parse-const-tok c))
+         (text (tok-text tok)))
+    (cond ((and *wast-result* (string= text "nan:canonical")) :nan-canonical)
+          ((and *wast-result* (string= text "nan:arithmetic")) :nan-arithmetic)
+          (t (or (parse-float-const text bits)
+                 (syntax-error-at tok "f~D constant out of range or malformed: ~A" bits text))))))
+
+(defun v128-pack (lanes width)
+  "One unsigned integer of LANES (integers, signed or unsigned), lane 0 in the
+low bits."
+  (loop for lane in lanes
+        for shift from 0 by width
+        sum (ash (ldb (byte width 0) lane) shift)))
+
+(defun parse-v128-const (c)
+  "The args of v128.const: (BITS), one unsigned integer. A .wast result with
+NaN-pattern lanes gives (BITS SHAPE LANES): BITS with 0 in the pattern lanes,
+SHAPE :f32x4 or :f64x2, LANES the lane bits or :nan-canonical / :nan-arithmetic."
+  (let* ((tok (cnext c))
+         (shape (and (kw-p tok) (v128-shape (tok-text tok)))))
+    (unless shape
+      (syntax-error-at (or tok (cur-end c)) "unexpected token ~A: expected a v128 shape"
+                       (item-text tok)))
+    (destructuring-bind (name count width kind &rest more) shape
+      (declare (ignore more))
+      (let ((lanes (loop repeat count
+                         collect (if kind
+                                     (parse-v128-float-lane c width)
+                                     (parse-int-arg c width)))))
+        (if (some #'keywordp lanes)
+            (list (v128-pack (substitute-if 0 #'keywordp lanes) width)
+                  (intern (string-upcase name) :keyword)
+                  lanes)
+            (list (v128-pack lanes width)))))))
+
+(defun lane-memory-p (c)
+  "The next token of a lane load or store is its memory index: a $name, or a
+number followed by another number or by offset= / align=."
+  (let ((item (cpeek c)))
+    (and (idx-tok-p item)
+         (or (id-tok-p item)
+             (let ((next (second-item c)))
+               (or (and (tok-p next) (eq (tok-kind next) :num))
+                   (and (kw-p next)
+                        (let ((text (tok-text next)))
+                          (or (eql 0 (search "offset=" text))
+                              (eql 0 (search "align=" text)))))))))))
+
 (defun prefixed-kw (c prefix)
   "The text after PREFIX of the next keyword when it starts with PREFIX."
   (let ((item (cpeek c)))
@@ -585,8 +650,8 @@ the try_table."
       (cnext c)
       (values (subseq (tok-text item) (length prefix)) item))))
 
-(defun parse-memarg (c info)
-  (let ((memory (or (opt-idx c :memory) (make-idx 0)))
+(defun parse-memarg (c info &optional (memory-p t))
+  (let ((memory (or (and memory-p (opt-idx c :memory)) (make-idx 0)))
         (offset 0)
         (wide nil)
         (align (op-info-align info)))
@@ -602,7 +667,11 @@ the try_table."
             (syntax-error-at tok "alignment must be a power of two: ~A" text))
           (setf align a))))
     (let ((memarg (make-instance 'memarg :offset offset :align align :memory memory)))
-      (when wide (push (cons memarg wide) *wide-offsets*))
+      (when (and wide (not (simd-op-p info)))
+        ;; wg-2.0 address.wast: a scalar load or store offset past 2^32-1 of an i32
+        ;; memory is malformed; wg-3.0 simd_address.wast reads it and leaves it to
+        ;; the validator (offset out of range).
+        (push (cons memarg wide) *wide-offsets*))
       memarg)))
 
 (defun second-item (c)
@@ -637,6 +706,18 @@ the try_table."
      (let ((table (or (opt-idx c :table) (make-idx 0))))
        (list table (parse-type-use c))))
     (:memarg (list (parse-memarg c info)))
+    (:memarg-lane
+     (let ((memarg (parse-memarg c info (lane-memory-p c))))
+       (list memarg (parse-lane c))))
+    (:v128 (parse-v128-const c))
+    (:lane (list (parse-lane c)))
+    (:shuffle
+     (let ((lanes (loop while (let ((item (cpeek c)))
+                                (and (tok-p item) (eq (tok-kind item) :num)))
+                        collect (parse-lane c))))
+       (unless (= 16 (length lanes))
+         (syntax-error-at (cwhere c) "invalid lane length"))
+       (list lanes)))
     (:select
      (let ((types '()) (written nil))
        (loop while (head-p (cpeek c) "result")

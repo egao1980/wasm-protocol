@@ -56,6 +56,27 @@ module."
         (syntax-error-at (ref-where (first *refs*)) "unexpected identifier in a .wast value"))
       instrs)))
 
+(defun parse-wast-results (c)
+  "The expected results of an assert_return, one instruction per result. An
+(either r...) is one instruction with op :EITHER whose args are the
+alternatives. v128 float lanes may be NaN patterns here."
+  (let ((*wast* t) (*wast-result* t) (*refs* '()) (*type-uses* '()) (*wide-offsets* '())
+        (*labels* '()) (*func* nil))
+    (let ((results
+            (loop for item = (cnext c)
+                  while item
+                  append (cond ((not (grp-p item)) (unexpected item))
+                               ((head-p item "either")
+                                (let ((alternatives (parse-instrs (enter item))))
+                                  (unless alternatives
+                                    (syntax-error-at item "unexpected token ): expected a result"))
+                                  (list (make-instance 'instruction :op :either
+                                                                    :args alternatives))))
+                               (t (parse-folded item))))))
+      (when *refs*
+        (syntax-error-at (ref-where (first *refs*)) "unexpected identifier in a .wast value"))
+      results)))
+
 (defun expect-group (c)
   (let ((item (cnext c)))
     (unless (grp-p item)
@@ -101,7 +122,7 @@ module."
         ((:invoke :get) (action-from group))
         (:assert-return
          (action-from (expect-group c))
-         (set-slot 'expected (parse-wast-instrs c)))
+         (set-slot 'expected (parse-wast-results c)))
         (:assert-trap
          (let ((g (expect-group c)))
            (if (head-p g "module") (module-from g) (action-from g)))

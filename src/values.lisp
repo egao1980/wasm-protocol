@@ -143,9 +143,11 @@ or :nan. No NaN ever passes through a host float."
 ;;; Conversion
 
 (defun to-wasm-value (value type)
-  "VALUE as a wasm value of TYPE (a val-type or :i32 :i64 :f32 :f64 :funcref
-:externref :exnref). An exnref is :null or an exception-object. Signals
-wasm-value-error when VALUE does not fit; an unknown designator is an error."
+  "VALUE as a wasm value of TYPE (a val-type or :i32 :i64 :f32 :f64 :v128
+:funcref :externref :exnref). A v128 is one unsigned integer below 2^128, lane 0
+in the low bits; integers down to -2^127 are taken modulo 2^128. An exnref is
+:null or an exception-object. Signals wasm-value-error when VALUE does not fit;
+an unknown designator is an error."
   (let ((vt (if (typep type 'val-type) type (designator-type type))))
     (flet ((type-mismatch ()
              (error 'wasm-value-error :message "type mismatch" :value value :type vt)))
@@ -164,7 +166,11 @@ wasm-value-error when VALUE does not fit; an unknown designator is an error."
                      (if (eq (wasm-float-kind value) kind) value (type-mismatch)))
                     ((and (realp value) (not (host-float-nan-p value)))
                      (wasm-float kind value))
-                    (t (type-mismatch)))))))
+                    (t (type-mismatch))))
+             (:v128
+              (if (and (integerp value) (<= (- (ash 1 127)) value (1- (ash 1 128))))
+                  (ldb (byte 128 0) value)
+                  (type-mismatch))))))
         (ref-type
          (cond ((eq value :null)
                 (if (ref-type-nullable vt) value (type-mismatch)))

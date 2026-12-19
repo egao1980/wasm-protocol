@@ -54,7 +54,7 @@ the initarg is the keyword named like SLOT."
 
 (define-node num-type (val-type)
   ((kind num-type-kind))
-  "A number type: KIND is :i32, :i64, :f32 or :f64.")
+  "A number type: KIND is :i32, :i64, :f32, :f64 or :v128.")
 
 (define-node ref-type (val-type)
   ((nullable ref-type-nullable t)
@@ -63,10 +63,10 @@ the initarg is the keyword named like SLOT."
 (a type index as written, name kept).")
 
 (defun make-val-type (designator)
-  "The value type named by DESIGNATOR: :i32 :i64 :f32 :f64 :funcref :externref
-:exnref."
+  "The value type named by DESIGNATOR: :i32 :i64 :f32 :f64 :v128 :funcref
+:externref :exnref."
   (ecase designator
-    ((:i32 :i64 :f32 :f64) (make-instance 'num-type :kind designator))
+    ((:i32 :i64 :f32 :f64 :v128) (make-instance 'num-type :kind designator))
     (:funcref (make-instance 'ref-type :nullable t :heap-type :func))
     (:externref (make-instance 'ref-type :nullable t :heap-type :extern))
     (:exnref (make-instance 'ref-type :nullable t :heap-type :exn))))

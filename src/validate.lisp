@@ -262,11 +262,11 @@ when it reads them. A type definition sees the types before it and itself."
 ;;; Entry points
 
 (defun validate-module (module)
-  "Validate MODULE (WebAssembly 2.0 without SIMD, plus the 3.0 multiple memories,
-memory64, table64, tail calls and typed function references). Returns MODULE,
-or signals WASM-VALIDATION-ERROR for the first error, in the reference
-interpreter's order. A handler that invokes SKIP-FIELD goes on with the next
-field."
+  "Validate MODULE (WebAssembly 2.0, plus the 3.0 multiple memories, memory64,
+table64, tail calls, typed function references, exceptions and SIMD with relaxed
+SIMD). Returns MODULE, or signals WASM-VALIDATION-ERROR for the first error, in
+the reference interpreter's order. A handler that invokes SKIP-FIELD goes on
+with the next field."
   (check-type module wasm-module)
   (let ((fields (module-fields module))
         (*type-key-cache* (make-hash-table :test 'equal)))
@@ -379,7 +379,7 @@ its instructions, its type uses and its own references."
                      (:table (add :table (first args)))
                      (:elem (add :elem (first args)))
                      (:data (add :data (first args)))
-                     (:memarg (add :memory (memarg-memory (first args))))
+                     ((:memarg :memarg-lane) (add :memory (memarg-memory (first args))))
                      (:memory (add :memory (first args)))
                      (:memory-copy (add :memory (first args)) (add :memory (second args)))
                      (:memory-init (add :memory (first args)) (add :data (second args)))

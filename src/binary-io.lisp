@@ -214,9 +214,13 @@ flag (the shared bit 0x02 among them) is malformed.")
 (defvar *op-by-fc* (make-hash-table)
   "0xFC sub-opcode -> op-info.")
 
+(defvar *op-by-fd* (make-hash-table)
+  "0xFD (SIMD) sub-opcode -> op-info.")
+
 (defun build-opcode-tables ()
   (clrhash *opcode-by-op*)
   (clrhash *op-by-fc*)
+  (clrhash *op-by-fd*)
   (fill *op-by-byte* nil)
   (loop for (name byte sub) in *opcodes*
         for info = (or (find-op name) (error "No op ~A in the op table." name))
@@ -224,6 +228,10 @@ flag (the shared bit 0x02 among them) is malformed.")
            (if sub
                (setf (gethash sub *op-by-fc*) info)
                (setf (aref *op-by-byte* byte) info)))
+  (loop for (sub name) in *simd-ops*
+        for info = (or (find-op name) (error "No op ~A in the op table." name))
+        do (setf (gethash (op-info-keyword info) *opcode-by-op*) (cons #xFD sub)
+                 (gethash sub *op-by-fd*) info))
   (maphash (lambda (keyword info)
              (unless (or (gethash keyword *opcode-by-op*)
                          (eq (op-info-imm info) :ref-extern))
@@ -244,7 +252,7 @@ flag (the shared bit 0x02 among them) is malformed.")
   "Standard sections in the order they must appear.")
 
 (defparameter *val-type-bytes*
-  '((#x7F . :i32) (#x7E . :i64) (#x7D . :f32) (#x7C . :f64)
+  '((#x7F . :i32) (#x7E . :i64) (#x7D . :f32) (#x7C . :f64) (#x7B . :v128)
     (#x70 . :funcref) (#x6F . :externref) (#x69 . :exnref))
   "Value type byte -> make-val-type designator.")
 
