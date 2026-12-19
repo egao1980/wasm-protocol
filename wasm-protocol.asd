@@ -1,5 +1,5 @@
 (defsystem "wasm-protocol"
-  :version "0.4.1"
+  :version "0.5.0"
   :description "WebAssembly modules as Lisp data for cl-stack: module model, WAT text with comments, binary format, validator, engine protocol"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -24,7 +24,8 @@
                (:file "engine-conditions")
                (:file "engine")
                (:file "host")
-               (:file "capabilities"))
+               (:file "capabilities")
+               (:file "debug"))
   :in-order-to ((test-op (test-op "wasm-protocol/tests"))))
 
 (defsystem "wasm-protocol/conformance"
@@ -70,7 +71,15 @@
                (:file "engine-limits")
                (:file "engine-spectest")
                (:file "engine-runner")
-               (:file "engine-runner-spec"))
+               (:file "engine-runner-spec")
+               (:file "debug-package")
+               (:file "debug-stub-engine")
+               (:file "debug-surface")
+               (:file "debug-restarts")
+               (:file "debug-frames")
+               (:file "debug-redefine")
+               (:file "debug-types")
+               (:file "debug-example"))
   :perform (test-op (o c)
                     (unless (symbol-call :rove :run c)
                       (error "Tests failed: ~A" (component-name c)))))

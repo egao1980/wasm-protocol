@@ -202,16 +202,18 @@ A handler that invokes SKIP-FIELD goes on with the next field."
     (check-fields (make-context fields module) fields :module)
     module))
 
-(defun type-instructions (instructions &key module (results nil results-p))
+(defun type-instructions (instructions &key module (results nil results-p) locals)
   "Type the instruction list INSTRUCTIONS as the body of a function with no
-params and no locals, against MODULE (NIL: an empty module).
+params and the locals LOCALS (a list of val-types, index order; default none),
+against MODULE (NIL: an empty module).
 Values: the results (RESULTS when given), the params the sequence takes from an
 empty stack (deepest first), and whether its end is unreachable. Without
 RESULTS, a branch to the outermost label or a return is an error."
+  (declare (type list locals))
   (let ((ctx (make-context (and module (module-fields module)) module))
         (end (if results-p results :unknown)))
     (setf (vctx-inferring ctx) t
-          (vctx-locals ctx) #()
+          (vctx-locals ctx) (coerce locals 'simple-vector)
           (vctx-return ctx) end)
     (push-frame ctx :func '() end '(:instructions))
     (check-sequence ctx instructions)
@@ -345,11 +347,7 @@ WASM-VALIDATION-ERROR; SKIP-FIELD goes on with the next field."
                (error "Replaced field ~A is not a field of the module." old))
              (unless (eq (class-of new) (class-of old))
                (error "Cannot redefine ~A as ~A: different classes." old new)))
-    (let* ((merged (append (mapcar (lambda (field)
-                                     (let ((entry (rassoc field replaces :test #'eq)))
-                                       (if entry (car entry) field)))
-                                   old-fields)
-                           (remove-if (lambda (field) (assoc field replaces :test #'eq)) list)))
+    (let* ((merged (merge-fields old-fields list replaces))
            (ctx (make-context merged module)))
       (check-fields ctx (append list (changed-dependents replaces module ctx list)) :fields)
       fields)))

@@ -1139,7 +1139,7 @@ wasm-module: one (module ...) or bare module fields."
   (let ((*def-pos* (make-hash-table :test 'eq)))
     (parse-module-items (lex (source-string source)))))
 
-(defun read-wat-input (source &key module redefine)
+(defun read-wat-input (source &key module redefine func)
   "Read SOURCE as a module, module fields or instructions.
 Values: the object, its kind (:module, :fields or :instructions) and, for
 fields, the redefinitions. Ids in fields and instructions resolve against
@@ -1153,8 +1153,10 @@ An import is not redefined by a definition, and a name defined twice in
 SOURCE is still a duplicate. The third value is the alist ((NEW . OLD) ...)
 in input order, NEW the field read and OLD MODULE's field, ready for
 VALIDATE-FIELDS :REPLACES; it is NIL when nothing is redefined, without
-REDEFINE or MODULE, and for :module and :instructions input. MODULE is not
-modified."
+REDEFINE or MODULE, and for :module and :instructions input. FUNC, a func
+node: ids of locals in instructions resolve against its params and locals.
+MODULE is not modified."
+  (declare (type (or null func) func))
   (let* ((items (lex (source-string source)))
          (*def-pos* (make-hash-table :test 'eq))
          (*pending* '())
@@ -1169,15 +1171,10 @@ modified."
              (let ((replaces (and redefine (redefinitions old-fields fields))))
                ;; NEW takes OLD's place, so names and inline-export targets
                ;; both resolve to OLD's index; the rest are appended.
-               (resolve (append (mapcar (lambda (old)
-                                          (or (car (rassoc old replaces :test #'eq)) old))
-                                        old-fields)
-                                (remove-if (lambda (new) (assoc new replaces :test #'eq))
-                                           fields))
-                        refs uses)
+               (resolve (merge-fields old-fields fields replaces) refs uses)
                (values fields :fields replaces))))
           (t
-           (let ((*refs* '()) (*type-uses* '()) (*labels* '()) (*func* nil))
+           (let ((*refs* '()) (*type-uses* '()) (*labels* '()) (*func* func))
              (let ((instrs (parse-instrs c)))
                (resolve old-fields (reverse *refs*) (reverse *type-uses*))
                (values instrs :instructions nil)))))))

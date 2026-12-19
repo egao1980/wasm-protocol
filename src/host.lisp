@@ -44,22 +44,30 @@ designators such as '((:i32 :i32) (:i32))."
 (defmethod call-function ((function host-function) args &key fuel max-depth)
   "Call the host function. A Lisp error that is not a trap, host error or
 not-supported is signalled again as wasm-host-error from a handler of the
-original (its restarts stay live), with USE-VALUE (a list of results). Results
-are converted against the result types outside the handler."
+original (its restarts stay live), with :CALL *CURRENT-CALL* and the restarts
+USE-VALUE (a list of results) and RETRY-INSTRUCTION (call the host function
+again). Results are converted against the result types outside the handler."
   (declare (ignore fuel max-depth))
   (convert-host-results
    (block call
-     (handler-bind
-         ((error (lambda (c)
-                   (unless (typep c '(or wasm-trap wasm-host-error wasm-not-supported))
-                     (restart-case (error 'wasm-host-error :cause c :function function
-                                                           :arguments args)
-                       (use-value (results)
-                         :report "Return RESULTS (a list) from the host function."
-                         :interactive (lambda ()
-                                        (format *query-io* "Results (evaluated list): ")
-                                        (force-output *query-io*)
-                                        (list (eval (read *query-io*))))
-                         (return-from call results)))))))
-       (multiple-value-list (apply (host-function-function function) args))))
+     (loop
+       (block attempt
+         (handler-bind
+             ((error (lambda (c)
+                       (unless (typep c '(or wasm-trap wasm-host-error wasm-not-supported))
+                         (restart-case (error 'wasm-host-error :cause c :function function
+                                                               :arguments args
+                                                               :call *current-call*)
+                           (use-value (results)
+                             :report "Return RESULTS (a list) from the host function."
+                             :interactive (lambda ()
+                                            (format *query-io* "Results (evaluated list): ")
+                                            (force-output *query-io*)
+                                            (list (eval (read *query-io*))))
+                             (return-from call results))
+                           (retry-instruction ()
+                             :report "Call the host function again."
+                             (return-from attempt)))))))
+           (return-from call
+             (multiple-value-list (apply (host-function-function function) args)))))))
    (func-type-results (host-function-type function))))

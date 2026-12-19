@@ -222,6 +222,15 @@ the initarg is the keyword named like SLOT."
   "The module's first START field, or NIL."
   (find-if (lambda (field) (typep field 'start)) (module-fields module)))
 
+(defun merge-fields (old-fields fields replaces)
+  "A fresh list: OLD-FIELDS with each OLD of REPLACES ((NEW . OLD) ...) replaced
+by its NEW, then the other FIELDS appended."
+  (append (mapcar (lambda (old)
+                    (let ((entry (rassoc old replaces :test #'eq)))
+                      (if entry (car entry) old)))
+                  old-fields)
+          (remove-if (lambda (new) (assoc new replaces :test #'eq)) fields)))
+
 ;;; Equality
 
 (defgeneric wasm-equal (a b)

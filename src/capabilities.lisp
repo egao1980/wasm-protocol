@@ -1,13 +1,13 @@
 (in-package #:wasm-protocol)
 
-;;; Slice 4: engine capabilities and the reserved operations of #2 and #3.
-;;; Contract stub: to implement.
+;;; Slice 4: engine capabilities and the reserved operations of #2 and #3;
+;;; slice 5 (#19) adds the debugger operations to the rows.
 
 (defparameter *engine-capabilities*
   '((:fuel "Calls take a fuel bound (:fuel of invoke / call-function, engine-fuel); running out signals wasm-fuel-exhausted")
-    (:live-frames "A trap or host error leaves the frames of the stopped call readable while it is signalled"
-                  call-frames)
-    (:step "Step into, over, out; breakpoints" step-call)
+    (:live-frames "A stopped call's frames stay readable and resumable while its stop is signalled"
+                  call-frames eval-in-frame restart-frame return-from-frame)
+    (:step "Step into, over, out; breakpoints" step-call add-breakpoint remove-breakpoint)
     (:interrupt "Stop a running call from another thread; it stops as a trap does" interrupt-call)
     (:redefine "Add or redefine fields of a live instance; running callers see a redefined function"
                redefine-fields)
@@ -49,8 +49,4 @@
        (error 'wasm-not-supported :operation ',name
                                   :capability (operation-capability ',name)))))
 
-(define-reserved-operation call-frames)
-(define-reserved-operation step-call)
-(define-reserved-operation interrupt-call)
-(define-reserved-operation redefine-fields)
 (define-reserved-operation snapshot-instance)

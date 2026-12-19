@@ -214,18 +214,27 @@ calls ENGINE-INSTANTIATE."
     (function-extern function)
     (t (access-error instance "not a function: ~S" function))))
 
-(defun invoke (instance function args &key fuel max-depth)
+(declaim (ftype function step-call))
+
+(defun invoke (instance function args &key fuel max-depth step)
   "Call FUNCTION (an export name, a function index or a function-extern) of
 INSTANCE with ARGS, Lisp values converted against its params. FUEL and MAX-DEPTH
-bound this call (NIL: the engine's). Returns a list of values."
-  (let ((f (invocable instance function)))
+bound this call (NIL: the engine's). STEP true: the call runs under STEP-CALL
+(capability :step), stopping before its first instruction. Returns a list of
+values."
+  (let ((f (invocable instance function))
+        (engine (instance-engine instance)))
+    (when step
+      (require-capability engine :step 'invoke))
     (when fuel
-      (require-capability (instance-engine instance) :fuel 'invoke))
+      (require-capability engine :fuel 'invoke))
     (let ((params (mapcar #'cdr (func-type-params (extern-type f)))))
       (unless (and (listp args) (= (length args) (length params)))
         (error 'wasm-value-error
                :value args
                :message (format nil "arity mismatch: ~D argument~:P, expected ~D"
                                 (if (listp args) (length args) 0) (length params))))
-      (call-function f (mapcar #'to-wasm-value args params)
-                     :fuel fuel :max-depth max-depth))))
+      (let ((converted (mapcar #'to-wasm-value args params)))
+        (if step
+            (step-call f converted :fuel fuel :max-depth max-depth)
+            (call-function f converted :fuel fuel :max-depth max-depth))))))
