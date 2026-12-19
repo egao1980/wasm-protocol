@@ -99,7 +99,10 @@
 
 (defun check-global (ctx global mode)
   (declare (ignore mode))
-  (check-const-expression ctx (global-init global) '(:init) (global-val-type global)))
+  ;; 3.0: the init sees the imported globals and the globals defined before it
+  (check-const-expression ctx (global-init global) '(:init) (global-val-type global)
+                          (or (position global (ctx-space ctx :global))
+                              (gethash :global (vctx-imported ctx) 0))))
 
 (defun check-table (ctx table mode)
   (declare (ignore mode))
@@ -126,21 +129,21 @@
   (let ((ref (elem-ref-type elem)))
     (loop for item in (elem-items elem)
           for k from 0
-          do (check-const-expression ctx item (list :item k) ref))
+          do (check-const-expression ctx item (list :item k) ref nil))
     (when (eq (elem-mode elem) :active)
       (let ((table (ctx-ref ctx :table (elem-table elem) nil)))
         (unless (val-type-matches-p ref (table-ref-type table) (ctx-types ctx))
           (invalid ctx "type mismatch" nil :expected (list (table-ref-type table))
                                            :actual (list ref)))
         (check-const-expression ctx (elem-offset elem) '(:offset)
-                                (address-type (table-limits table)))))))
+                                (address-type (table-limits table)) nil)))))
 
 (defun check-data (ctx data mode)
   (declare (ignore mode))
   (when (eq (data-mode data) :active)
     (let ((memory (ctx-ref ctx :memory (data-memory data) nil)))
       (check-const-expression ctx (data-offset data) '(:offset)
-                              (address-type (memory-limits memory))))))
+                              (address-type (memory-limits memory)) nil))))
 
 (defun check-func-body (ctx func mode)
   (declare (ignore mode))
@@ -316,11 +319,9 @@ when it reads them. A type definition sees the types before it and itself."
 ;;; Entry points
 
 (defun validate-module (module)
-  "Validate MODULE (WebAssembly 2.0, plus the 3.0 multiple memories, memory64,
-table64, tail calls, typed function references, exceptions, SIMD with relaxed
-SIMD and garbage collection). Returns MODULE, or signals WASM-VALIDATION-ERROR
-for the first error, in the reference interpreter's order. A handler that
-invokes SKIP-FIELD goes on with the next field."
+  "Validate MODULE (WebAssembly 3.0). Returns MODULE, or signals
+WASM-VALIDATION-ERROR for the first error, in the reference interpreter's order.
+A handler that invokes SKIP-FIELD goes on with the next field."
   (check-type module wasm-module)
   (let ((fields (module-fields module))
         (*identity-cache* (make-hash-table :test 'eq)))
