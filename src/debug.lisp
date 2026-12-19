@@ -350,7 +350,8 @@ other error leaves the old one. Returns the fields.")
 ;;; #18: the type index space
 
 (defun module-type-space (module)
-  "A fresh simple-vector of the func-types of MODULE's type index space: its type
-definitions, then the implicit types of inline type uses, as WRITE-WASM numbers
+  "A fresh simple-vector of the composite types (func-type, struct-type,
+array-type) of MODULE's type index space: its type definitions (rec groups
+flattened), then the implicit types of inline type uses, as WRITE-WASM numbers
 them. MODULE is not modified."
   (map 'simple-vector #'type-def-type (type-space (module-fields module))))

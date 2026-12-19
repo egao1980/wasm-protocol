@@ -7,17 +7,22 @@
 
 ;;; Type matching
 
-;;; Closed type keys (3.0 slice 3). A heap-type index means type N of the
-;;; module it sits in; its closed key is module-free and EQUAL-comparable:
+;;; Closed type keys (3.0 slices 3 and 6). A heap-type index means type N of
+;;; the module it sits in; its closed key is module-free and EQUAL-comparable,
+;;; the same for iso-recursively equivalent types of any module:
 ;;;   key ::= :i32 | :i64 | :f32 | :f64 | :v128 | (:ref NULLABLE HEAP)
-;;;   HEAP ::= :func | :extern | :bot | (:func (KEY ...) (KEY ...)) | (:self) | :unknown
-;;; A type refers to earlier types and itself only (singleton rec groups), so a
-;;; key is a finite tree; (:self) is a reference of a type to itself.
+;;;   HEAP ::= abstract heap type keyword | TYPE | (:rec I) | :unknown
+;;;   TYPE ::= (:type (SUB ...) I), the rec group's member keys and a position
+;;;   SUB ::= (FINAL (HEAP ...) COMP), COMP (:func (KEY ...) (KEY ...)),
+;;;           (:struct ((STORAGE MUT) ...)) or (:array (STORAGE MUT))
+;;; A type refers to earlier types and its own group only, so a key is a finite
+;;; tree; (:rec I) is a reference to member I of the group it sits in.
+;;; Subtyping of defined types walks the declared supertypes by key.
 
 (defvar *type-key-cache* nil
   "EQUAL hash table (types-vector . index) -> closed key while validating, or NIL.")
 
-(declaim (ftype function type-space))
+(declaim (ftype function type-space check-heap-type group-key sub-key comp-key))
 
 (defun context-types (context)
   "The type space of type CONTEXT: a wasm-module, a vector of type-defs, or NIL."
@@ -28,54 +33,161 @@
 
 (declaim (ftype function val-key))
 
+(defun type-group-bounds (types n)
+  "Values: the index of the first type of the rec group of type N of TYPES, and
+the group's size. A type outside a written (rec ...) is a group of one."
+  (let* ((def (aref types n))
+         (group (and (typep def 'type-def) (type-def-group def)))
+         (members (and group (rec-group-types group)))
+         (pos (and members (position def members)))
+         (start (and pos (- n pos))))
+    (if (and start
+             (>= start 0)
+             (<= (+ start (length members)) (length types))
+             (loop for m in members
+                   for i from start
+                   always (eq m (aref types i))))
+        (values start (length members))
+        (values n 1))))
+
 (defun type-key (types n)
-  "The closed key of type N of the vector TYPES, or :UNKNOWN."
+  "The closed key of type N of the vector TYPES, or :UNKNOWN: (:type GROUP-KEY
+POSITION), equal for iso-recursively equivalent types of any module."
   (if (and (integerp n) (< -1 n (length types)))
       (let ((cache *type-key-cache*)
             (cell (cons types n)))
         (or (and cache (gethash cell cache))
-            (let* ((sig (type-def-type (aref types n)))
-                   (key (list :func
-                              (mapcar (lambda (p) (val-key (cdr p) types n)) (func-type-params sig))
-                              (mapcar (lambda (r) (val-key r types n)) (func-type-results sig)))))
+            (let ((key (multiple-value-bind (start size) (type-group-bounds types n)
+                         (list :type (group-key types start size) (- n start)))))
               (when cache (setf (gethash cell cache) key))
               key)))
       :unknown))
 
-(defun heap-key (heap types &optional self)
-  "The closed key of heap type HEAP in TYPES; SELF is the index of the type HEAP
-sits in, if any."
-  (if (typep heap 'idx)
-      (let ((n (idx-value heap)))
-        (cond ((and self (eql n self)) '(:self))
-              ((and self (integerp n) (> n self)) :unknown)
-              (t (type-key types n))))
-      heap))
+(defun group-key (types start size)
+  "The closed key of the rec group of SIZE types from START in TYPES: a list of
+its members' keys, a reference inside the group as (:rec I)."
+  (let* ((cache *type-key-cache*)
+         (cell (list* :group types start)))
+    (or (and cache (gethash cell cache))
+        (let ((key (loop for i from start below (+ start size)
+                         collect (sub-key types (aref types i) start size))))
+          (when cache (setf (gethash cell cache) key))
+          key))))
 
-(defun val-key (type types &optional self)
+(defun ref-key (idx types start size)
+  "The key of type index IDX inside the group of SIZE types from START."
+  (let ((m (idx-value idx)))
+    (cond ((not (integerp m)) :unknown)
+          ((and (<= start m) (< m (+ start size))) (list :rec (- m start)))
+          ((< -1 m start) (type-key types m))
+          (t :unknown))))
+
+(defun sub-key (types def start size)
+  (if (typep def 'type-def)
+      (list (and (type-def-final def) t)
+            (mapcar (lambda (s) (ref-key s types start size)) (type-def-supertypes def))
+            (comp-key (type-def-type def) types start size))
+      :unknown))
+
+(defun comp-key (comp types start size)
+  (flet ((vk (type) (val-key type types start size))
+         (fk (field)
+           (let ((storage (field-type-storage field)))
+             (list (if (keywordp storage) storage (val-key storage types start size))
+                   (and (field-type-mutable field) t)))))
+    (typecase comp
+      (func-type (list :func
+                       (mapcar (lambda (p) (vk (cdr p))) (func-type-params comp))
+                       (mapcar #'vk (func-type-results comp))))
+      (struct-type (list :struct (mapcar #'fk (struct-type-fields comp))))
+      (array-type (list :array (fk (array-type-field comp))))
+      (t :unknown))))
+
+(defun heap-key (heap types &optional start size)
+  "The closed key of heap type HEAP in TYPES; START and SIZE bound the rec group
+HEAP sits in, if any."
+  (cond ((not (typep heap 'idx)) heap)
+        (start (ref-key heap types start size))
+        (t (type-key types (idx-value heap)))))
+
+(defun val-key (type types &optional start size)
   "The closed key of value TYPE in TYPES."
   (etypecase type
     (num-type (num-type-kind type))
     (ref-type (list :ref (and (ref-type-nullable type) t)
-                    (heap-key (ref-type-heap-type type) types self)))))
+                    (heap-key (ref-type-heap-type type) types start size)))))
+
+(defparameter *abstract-supertypes*
+  '((:none :i31 :struct :array :eq :any) (:i31 :eq :any) (:struct :eq :any)
+    (:array :eq :any) (:eq :any) (:any)
+    (:nofunc :func) (:func) (:noextern :extern) (:extern) (:noexn :exn) (:exn))
+  "Abstract heap type -> the abstract heap types above it (the GC lattice).")
+
+(defun abstract-subtype-p (a b)
+  "Abstract heap type A is below or equal to B."
+  (or (eq a b) (eq a :bot) (and (member b (cdr (assoc a *abstract-supertypes*))) t)))
+
+(defun type-kind (types n)
+  "The abstract heap type of type N of TYPES (:func, :struct or :array), or NIL."
+  (when (and (integerp n) (< -1 n (length types)))
+    (let ((def (aref types n)))
+      (and (typep def 'type-def)
+           (typecase (type-def-type def)
+             (func-type :func)
+             (struct-type :struct)
+             (array-type :array))))))
+
+(defun top-heap-type (heap types)
+  "The top of the hierarchy of heap type HEAP (in TYPES): :any, :func, :extern
+or :exn; NIL for an unknown type index."
+  (let ((abstract (if (typep heap 'idx) (type-kind types (idx-value heap)) heap)))
+    (case abstract
+      ((:any :eq :i31 :struct :array :none) :any)
+      ((:func :nofunc) :func)
+      ((:extern :noextern) :extern)
+      ((:exn :noexn) :exn)
+      (t nil))))
+
+(defun concrete-subtype-p (a a-types b b-types)
+  "Type A of A-TYPES is a subtype of type B of B-TYPES: B is equivalent to A or
+to one of A's declared supertypes, transitively."
+  (let ((target (type-key b-types b)))
+    (and (consp target)
+         (loop with n = a
+               while (and (integerp n) (< -1 n (length a-types)))
+               do (when (equal (type-key a-types n) target) (return t))
+                  (let* ((def (aref a-types n))
+                         (super (and (typep def 'type-def)
+                                     (first (type-def-supertypes def))))
+                         (m (and super (idx-value super))))
+                    (unless (and (integerp m) (< m n)) (return nil))
+                    (setf n m))
+               finally (return nil)))))
 
 (defun heap-matches-p (actual actual-context expected expected-context)
   "Heap type ACTUAL (in ACTUAL-CONTEXT) is a subtype of EXPECTED (in
 EXPECTED-CONTEXT)."
   (cond ((eq actual :bot) t)
-        ((keywordp actual) (eq actual expected))
-        ((eq expected :func) t)
-        ((keywordp expected) nil)
+        ((and (keywordp actual) (keywordp expected)) (abstract-subtype-p actual expected))
+        ((keywordp actual)
+         ;; below a type index: only the bottom of its hierarchy
+         (let ((kind (type-kind (context-types expected-context) (idx-value expected))))
+           (case kind
+             (:func (eq actual :nofunc))
+             ((:struct :array) (eq actual :none))
+             (t nil))))
+        ((keywordp expected)
+         (let ((kind (type-kind (context-types actual-context) (idx-value actual))))
+           (and kind (abstract-subtype-p kind expected))))
         ((and (eq actual-context expected-context)
               (eql (idx-value actual) (idx-value expected)))
          t)
         (t (let* ((actual-types (context-types actual-context))
                   (expected-types (if (eq actual-context expected-context)
                                       actual-types
-                                      (context-types expected-context)))
-                  (a (heap-key actual actual-types))
-                  (b (heap-key expected expected-types)))
-             (and (consp a) (equal a b))))))
+                                      (context-types expected-context))))
+             (concrete-subtype-p (idx-value actual) actual-types
+                                 (idx-value expected) expected-types)))))
 
 (defun ref-types-match-p (actual actual-context expected expected-context)
   (and (or (ref-type-nullable expected) (not (ref-type-nullable actual)))
@@ -153,10 +265,13 @@ params and results)."
       (error "No value type designator ~S" designator)))
 
 (defun heap-ref-type (heap-type)
-  "The nullable reference type of HEAP-TYPE (:func, :extern, :exn or a type index)."
-  (if (typep heap-type 'idx)
-      (make-instance 'ref-type :nullable t :heap-type heap-type)
-      (designator-type (ecase heap-type (:func :funcref) (:extern :externref) (:exn :exnref)))))
+  "The nullable reference type of HEAP-TYPE (an abstract heap type keyword or a
+type index)."
+  (case heap-type
+    (:func (designator-type :funcref))
+    (:extern (designator-type :externref))
+    (:exn (designator-type :exnref))
+    (t (make-instance 'ref-type :nullable t :heap-type heap-type))))
 
 (defvar *bottom-ref* (make-instance 'ref-type :nullable nil :heap-type :bot)
   "The validator's (ref bot): a non-null reference of unknown heap type, below
@@ -194,12 +309,13 @@ set local indices at entry (restored when the frame ends)."
 
 (defstruct (vctx (:constructor %make-vctx))
   "The validation context. SPACES: index space keyword -> vector of declaration
-nodes, imports first. IMPORTED: index space keyword -> number of imports. REFS:
-declared function references. GLOBAL-LIMIT: number of globals visible, NIL for
-all (constant expressions see only imported ones in 2.0). The rest is the
-state of the expression being checked; INITS: indices of the non-defaultable
-locals set so far, PARAM-COUNT: the locals that are params (always set)."
-  module fields spaces imported refs exports global-limit field
+nodes, imports first. IMPORTED: index space keyword -> number of imports. USES:
+type use -> its type index. REFS: declared function references. GLOBAL-LIMIT:
+number of globals visible, NIL for all. CONST: checking a constant expression.
+The rest is the state of the expression being checked; INITS: indices of the
+non-defaultable locals set so far, PARAM-COUNT: the locals that are params
+(always set)."
+  module fields spaces imported uses refs exports global-limit const field
   locals return stack (depth 0) frames params inferring (inits '()) (param-count 0))
 
 (defun ctx-space (ctx kind)
@@ -247,29 +363,34 @@ and index space keyword -> number of imports."
     refs))
 
 (defun type-space (fields)
-  "The type index space of FIELDS: the type definitions, then the implicit types
-the text format adds for inline type uses that match none (ASSIGN-TYPES, the
-binary writer's numbering), as fresh type-defs owned by the context."
-  (let* ((defs (remove-if-not (lambda (f) (typep f 'type-def)) fields))
-         (implicit (nthcdr (length defs) (assign-types fields))))
-    (coerce (append defs
-                    (mapcar (lambda (entry)
-                              (make-instance 'type-def
-                                             :sig (make-instance 'func-type
-                                                                 :params (mapcar (lambda (p) (cons nil p))
-                                                                                 (car entry))
-                                                                 :results (cdr entry))))
-                            implicit))
-            'simple-vector)))
+  "The type index space of FIELDS: the type definitions (rec groups flattened),
+then the implicit types the text format adds for inline type uses that match
+none (ASSIGN-TYPES, the binary writer's numbering), as fresh type-defs owned by
+the context. Second value: type use -> its index in that space."
+  (let ((defs (type-defs-of fields)))
+    (multiple-value-bind (entries uses) (assign-types fields)
+      (values
+       (coerce (append defs
+                       (mapcar (lambda (entry)
+                                 (make-instance 'type-def
+                                                :sig (make-instance 'func-type
+                                                                    :params (mapcar (lambda (p) (cons nil p))
+                                                                                    (car entry))
+                                                                    :results (cdr entry))))
+                               (nthcdr (length defs) entries)))
+               'simple-vector)
+       uses))))
 
 (defun make-context (fields module)
   "A context for FIELDS (in index order); MODULE is passed to type matching."
   (multiple-value-bind (spaces imported) (build-spaces fields)
-    (setf (gethash :type spaces) (type-space fields))
-    (%make-vctx :module module :fields fields :spaces spaces :imported imported
-                :refs (declared-refs fields)
-                :exports (coerce (remove-if-not (lambda (f) (typep f 'wasm-export)) fields)
-                                 'simple-vector))))
+    (multiple-value-bind (types uses) (type-space fields)
+      (setf (gethash :type spaces) types)
+      (%make-vctx :module module :fields fields :spaces spaces :imported imported
+                  :uses uses
+                  :refs (declared-refs fields)
+                  :exports (coerce (remove-if-not (lambda (f) (typep f 'wasm-export)) fields)
+                                   'simple-vector)))))
 
 ;;; Conditions
 
@@ -332,7 +453,10 @@ field and position CTX is at."
 it has an index, else its inline params and results."
   (cond ((null use) (cons nil nil))
         ((type-use-index use)
-         (def-sig (type-def-type (ctx-ref ctx :type (type-use-index use) insn))))
+         (let ((comp (type-def-type (ctx-ref ctx :type (type-use-index use) insn))))
+           (unless (typep comp 'func-type)
+             (invalid ctx "type mismatch" insn))
+           (def-sig comp)))
         (t (cons (mapcar #'cdr (type-use-params use)) (type-use-results use)))))
 
 (defun func-sig (ctx func insn)
@@ -651,19 +775,12 @@ match the function's, its params are popped, the rest is unreachable."
                (push-types ctx (list (i32-type)))))
 
 (defun func-type-index (ctx func insn)
-  "The index in the type space of FUNC's type: its (type x), else the first type
-with the same closed key (the implicit type of an inline type use)."
+  "The index in the type space of FUNC's type: its (type x), else the index the
+binary writer gives its inline type use."
   (let ((use (func-type-use func)))
-    (if (and use (type-use-index use))
-        (idx-number (type-use-index use))
-        (let* ((types (ctx-types ctx))
-               (sig (func-sig ctx func insn))
-               (key (list :func
-                          (mapcar (lambda (type) (val-key type types)) (car sig))
-                          (mapcar (lambda (type) (val-key type types)) (cdr sig)))))
-          (or (loop for n below (length types)
-                    when (equal key (type-key types n)) return n)
-              (invalid ctx "unknown type" insn))))))
+    (cond ((and use (type-use-index use)) (idx-number (type-use-index use)))
+          ((and use (vctx-uses ctx) (gethash use (vctx-uses ctx))))
+          (t (invalid ctx "unknown type" insn)))))
 
 (set-checker :ref.func
              (lambda (ctx insn)
@@ -703,9 +820,11 @@ with the same closed key (the implicit type of an inline type use)."
 
 (defun ref-type-to (ctx idx insn)
   "Values: the nullable (ref null IDX) and the function type IDX names."
-  (let ((def (ctx-ref ctx :type idx insn)))
+  (let ((comp (type-def-type (ctx-ref ctx :type idx insn))))
+    (unless (typep comp 'func-type)
+      (invalid ctx "type mismatch" insn))
     (values (make-instance 'ref-type :nullable t :heap-type (make-idx (idx-number idx)))
-            (def-sig (type-def-type def)))))
+            (def-sig comp))))
 
 (set-checker :call_ref
              (lambda (ctx insn)
@@ -759,6 +878,255 @@ types. Checked in the label context outside the try_table."
                  (pop-operands ctx (car sig) insn)
                  (check-block ctx :block sig (instruction-body insn) prefix)
                  (push-types ctx (cdr sig)))))
+
+;;; Garbage collection (3.0 slice 6)
+
+(defun ref-to (idx &optional (nullable nil))
+  "(ref IDX) or, NULLABLE, (ref null IDX), IDX a type index (idx or integer)."
+  (make-instance 'ref-type :nullable nullable :heap-type (make-idx (idx-number idx))))
+
+(defun abstract-ref (heap &optional (nullable t))
+  (make-instance 'ref-type :nullable nullable :heap-type heap))
+
+(defun composite-of (ctx idx class insn)
+  "The composite type (of CLASS: struct-type or array-type) type IDX names;
+\"unknown type\" or \"type mismatch\" when there is none."
+  (let ((comp (type-def-type (ctx-ref ctx :type idx insn))))
+    (unless (typep comp class)
+      (invalid ctx "type mismatch" insn))
+    comp))
+
+(defun unpacked-type (field)
+  "The operand type of FIELD: i32 for a packed field, else its storage type."
+  (let ((storage (field-type-storage field)))
+    (if (keywordp storage) (i32-type) storage)))
+
+(defun field-defaultable-p (field)
+  (let ((storage (field-type-storage field)))
+    (or (keywordp storage) (defaultable-p storage))))
+
+(defun storage-matches-p (actual expected types)
+  "Storage type ACTUAL is below EXPECTED: the same packed type, or matching
+value types."
+  (if (or (keywordp actual) (keywordp expected))
+      (eq actual expected)
+      (val-type-matches-p actual expected types)))
+
+(defun field-matches-p (actual expected types)
+  "Field type ACTUAL is below EXPECTED: same mutability; a mutable field's
+storage both ways, an immutable one's covariantly."
+  (and (eq (and (field-type-mutable actual) t) (and (field-type-mutable expected) t))
+       (storage-matches-p (field-type-storage actual) (field-type-storage expected) types)
+       (or (not (field-type-mutable actual))
+           (storage-matches-p (field-type-storage expected) (field-type-storage actual) types))))
+
+(defun struct-field (ctx idx field-idx insn)
+  "Values: the field FIELD-IDX of struct type IDX, and the struct ref type."
+  (let* ((comp (composite-of ctx idx 'struct-type insn))
+         (n (idx-number field-idx))
+         (fields (struct-type-fields comp)))
+    (unless (and (integerp n) (< -1 n (length fields)))
+      (invalid ctx (format nil "unknown field ~D" n) insn))
+    (values (nth n fields) (ref-to idx t))))
+
+(defun array-field (ctx idx insn)
+  "The element field of array type IDX."
+  (array-type-field (composite-of ctx idx 'array-type insn)))
+
+(set-checker :ref.eq
+             (lambda (ctx insn)
+               (let ((eq (abstract-ref :eq)))
+                 (pop-operands ctx (list eq eq) insn)
+                 (push-types ctx (list (i32-type))))))
+
+(set-checker :ref.i31
+             (lambda (ctx insn)
+               (pop-operands ctx (list (i32-type)) insn)
+               (push-types ctx (list (abstract-ref :i31 nil)))))
+
+(set-checker '(:i31.get_s :i31.get_u)
+             (lambda (ctx insn)
+               (pop-operands ctx (list (abstract-ref :i31)) insn)
+               (push-types ctx (list (i32-type)))))
+
+(set-checker '(:any.convert_extern :extern.convert_any)
+             (lambda (ctx insn)
+               (multiple-value-bind (from to)
+                   (if (eq (instruction-op insn) :any.convert_extern)
+                       (values :extern :any)
+                       (values :any :extern))
+                 (let ((type (first (pop-operands ctx (list (abstract-ref from)) insn))))
+                   (push-types ctx (list (abstract-ref to (and (typep type 'ref-type)
+                                                               (ref-type-nullable type)))))))))
+
+(defun cast-operand (ctx type insn)
+  "The nullable top type of the hierarchy of reference TYPE: what a cast to
+TYPE takes."
+  (check-heap-type ctx type insn)
+  (abstract-ref (or (top-heap-type (ref-type-heap-type type) (ctx-types ctx))
+                    (invalid ctx "unknown type" insn))))
+
+(set-checker '(:ref.test :ref.cast)
+             (lambda (ctx insn)
+               (let ((type (first (instruction-args insn))))
+                 (pop-operands ctx (list (cast-operand ctx type insn)) insn)
+                 (push-types ctx (list (if (eq (instruction-op insn) :ref.test) (i32-type) type))))))
+
+(defun ref-difference (rt1 rt2)
+  "RT1 minus RT2: RT1's heap type, nullable when RT1 is and RT2 is not."
+  (make-instance 'ref-type :nullable (and (ref-type-nullable rt1) (not (ref-type-nullable rt2)))
+                           :heap-type (ref-type-heap-type rt1)))
+
+(set-checker '(:br_on_cast :br_on_cast_fail)
+             (lambda (ctx insn)
+               (destructuring-bind (label rt1 rt2) (instruction-args insn)
+                 (check-heap-type ctx rt1 insn)
+                 (check-heap-type ctx rt2 insn)
+                 (unless (val-type-matches-p rt2 rt1 (ctx-types ctx))
+                   (invalid ctx "type mismatch" insn :expected (list rt1) :actual (list rt2)))
+                 (pop-operands ctx (list rt1) insn)
+                 (let* ((types (label-types ctx label insn))
+                        (last (car (last types)))
+                        (rest (butlast types))
+                        (cast-p (eq (instruction-op insn) :br_on_cast))
+                        (branch (if cast-p rt2 (ref-difference rt1 rt2)))
+                        (fall (if cast-p (ref-difference rt1 rt2) rt2)))
+                   (unless (and (typep last 'ref-type) (fits-p ctx branch last))
+                     (invalid ctx "type mismatch" insn :expected types :actual (list branch)))
+                   (pop-operands ctx rest insn)
+                   (push-types ctx rest)
+                   (push-types ctx (list fall))))))
+
+(set-checker :struct.new
+             (lambda (ctx insn)
+               (let* ((idx (first (instruction-args insn)))
+                      (comp (composite-of ctx idx 'struct-type insn)))
+                 (pop-operands ctx (mapcar #'unpacked-type (struct-type-fields comp)) insn)
+                 (push-types ctx (list (ref-to idx))))))
+
+(set-checker :struct.new_default
+             (lambda (ctx insn)
+               (let* ((idx (first (instruction-args insn)))
+                      (comp (composite-of ctx idx 'struct-type insn)))
+                 (unless (every #'field-defaultable-p (struct-type-fields comp))
+                   (invalid ctx "field type is not defaultable" insn))
+                 (push-types ctx (list (ref-to idx))))))
+
+(set-checker '(:struct.get :struct.get_s :struct.get_u)
+             (lambda (ctx insn)
+               (destructuring-bind (idx field-idx) (instruction-args insn)
+                 (multiple-value-bind (field ref) (struct-field ctx idx field-idx insn)
+                   (let ((packed (keywordp (field-type-storage field))))
+                     (if (eq (instruction-op insn) :struct.get)
+                         (when packed (invalid ctx "field is packed" insn))
+                         (unless packed (invalid ctx "field is unpacked" insn))))
+                   (pop-operands ctx (list ref) insn)
+                   (push-types ctx (list (unpacked-type field)))))))
+
+(set-checker :struct.set
+             (lambda (ctx insn)
+               (destructuring-bind (idx field-idx) (instruction-args insn)
+                 (multiple-value-bind (field ref) (struct-field ctx idx field-idx insn)
+                   (unless (field-type-mutable field)
+                     (invalid ctx "field is immutable" insn))
+                   (pop-operands ctx (list ref (unpacked-type field)) insn)))))
+
+(defun check-mutable-array (ctx field insn)
+  (unless (field-type-mutable field)
+    (invalid ctx "array is immutable" insn)))
+
+(defun check-numeric-array (ctx field insn)
+  (let ((storage (field-type-storage field)))
+    (unless (or (keywordp storage) (typep storage 'num-type))
+      (invalid ctx "array type is not numeric or vector" insn))))
+
+(defun check-elem-to-array (ctx field elem-idx insn)
+  "The element segment ELEM-IDX holds references that fit array FIELD."
+  (let ((elem-ref (elem-ref-type (ctx-ref ctx :elem elem-idx insn)))
+        (storage (field-type-storage field)))
+    (unless (and (not (keywordp storage))
+                 (val-type-matches-p elem-ref storage (ctx-types ctx)))
+      (invalid ctx "type mismatch" insn :expected (list storage) :actual (list elem-ref)))))
+
+(set-checker '(:array.new :array.new_default :array.new_fixed :array.new_data :array.new_elem)
+             (lambda (ctx insn)
+               (let* ((args (instruction-args insn))
+                      (idx (first args))
+                      (field (array-field ctx idx insn))
+                      (i32 (i32-type)))
+                 (pop-operands ctx
+                               (ecase (instruction-op insn)
+                                 (:array.new (list (unpacked-type field) i32))
+                                 (:array.new_default
+                                  (unless (field-defaultable-p field)
+                                    (invalid ctx "array type is not defaultable" insn))
+                                  (list i32))
+                                 (:array.new_fixed
+                                  (make-list (second args) :initial-element (unpacked-type field)))
+                                 (:array.new_data
+                                  (check-numeric-array ctx field insn)
+                                  (ctx-ref ctx :data (second args) insn)
+                                  (list i32 i32))
+                                 (:array.new_elem
+                                  (check-elem-to-array ctx field (second args) insn)
+                                  (list i32 i32)))
+                               insn)
+                 (push-types ctx (list (ref-to idx))))))
+
+(set-checker '(:array.get :array.get_s :array.get_u)
+             (lambda (ctx insn)
+               (let* ((idx (first (instruction-args insn)))
+                      (field (array-field ctx idx insn))
+                      (packed (keywordp (field-type-storage field))))
+                 (if (eq (instruction-op insn) :array.get)
+                     (when packed (invalid ctx "array is packed" insn))
+                     (unless packed (invalid ctx "array is unpacked" insn)))
+                 (pop-operands ctx (list (ref-to idx t) (i32-type)) insn)
+                 (push-types ctx (list (unpacked-type field))))))
+
+(set-checker :array.set
+             (lambda (ctx insn)
+               (let* ((idx (first (instruction-args insn)))
+                      (field (array-field ctx idx insn)))
+                 (check-mutable-array ctx field insn)
+                 (pop-operands ctx (list (ref-to idx t) (i32-type) (unpacked-type field)) insn))))
+
+(set-checker :array.len
+             (lambda (ctx insn)
+               (pop-operands ctx (list (abstract-ref :array)) insn)
+               (push-types ctx (list (i32-type)))))
+
+(set-checker :array.fill
+             (lambda (ctx insn)
+               (let* ((idx (first (instruction-args insn)))
+                      (field (array-field ctx idx insn))
+                      (i32 (i32-type)))
+                 (check-mutable-array ctx field insn)
+                 (pop-operands ctx (list (ref-to idx t) i32 (unpacked-type field) i32) insn))))
+
+(set-checker :array.copy
+             (lambda (ctx insn)
+               (destructuring-bind (dst src) (instruction-args insn)
+                 (let ((dst-field (array-field ctx dst insn))
+                       (src-field (array-field ctx src insn))
+                       (i32 (i32-type)))
+                   (check-mutable-array ctx dst-field insn)
+                   (unless (storage-matches-p (field-type-storage src-field)
+                                              (field-type-storage dst-field) (ctx-types ctx))
+                     (invalid ctx "array types do not match" insn))
+                   (pop-operands ctx (list (ref-to dst t) i32 (ref-to src t) i32 i32) insn)))))
+
+(set-checker '(:array.init_data :array.init_elem)
+             (lambda (ctx insn)
+               (destructuring-bind (idx seg) (instruction-args insn)
+                 (let ((field (array-field ctx idx insn))
+                       (i32 (i32-type)))
+                   (check-mutable-array ctx field insn)
+                   (if (eq (instruction-op insn) :array.init_data)
+                       (progn (check-numeric-array ctx field insn)
+                         (ctx-ref ctx :data seg insn))
+                       (check-elem-to-array ctx field seg insn))
+                   (pop-operands ctx (list (ref-to idx t) i32 i32 i32) insn)))))
 
 (set-checker :drop (lambda (ctx insn) (pop-operands ctx '(:any) insn)))
 
@@ -902,11 +1270,23 @@ them must be set before it is read."
   (pop-frame ctx))
 
 (defun const-instruction-p (ctx insn)
-  "INSN may appear in a constant expression (2.0: constants, ref.null, ref.func,
-global.get of an immutable global)."
+  "INSN may appear in a constant expression: constants, ref.null, ref.func,
+global.get of an immutable global, the extended-constant i32 / i64 add, sub and
+mul, and the GC allocations and conversions."
   (case (instruction-op insn)
-    ((:i32.const :i64.const :f32.const :f64.const :v128.const :ref.null :ref.func) t)
-    (:global.get (not (global-mutable (ctx-ref ctx :global (first (instruction-args insn)) insn))))
+    ((:i32.const :i64.const :f32.const :f64.const :v128.const :ref.null :ref.func
+      :i32.add :i32.sub :i32.mul :i64.add :i64.sub :i64.mul
+      :struct.new :struct.new_default :array.new :array.new_default :array.new_fixed
+      :ref.i31 :any.convert_extern :extern.convert_any)
+     t)
+    (:global.get
+     (let* ((n (idx-number (first (instruction-args insn))))
+            (space (ctx-space ctx :global))
+            (limit (or (vctx-global-limit ctx) (length space))))
+       (cond ((and (integerp n) (< -1 n limit)) (not (global-mutable (svref space n))))
+             ;; a defined global: refused when mutable, else unknown (not visible)
+             ((and (integerp n) (< -1 n (length space)) (global-mutable (svref space n))) nil)
+             (t (ctx-ref ctx :global (first (instruction-args insn)) insn)))))
     (t nil)))
 
 (defun check-const-expression (ctx instrs head type)

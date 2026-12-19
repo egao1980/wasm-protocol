@@ -21,7 +21,7 @@ nan:canonical or nan:arithmetic.")
   "(memarg . token) of memargs read with an offset above 2^32-1, newest first:
 malformed when their memory turns out to be an i32 memory.")
 
-(defstruct ref idx space name where func target)
+(defstruct ref idx space name where func target owner)
 (defstruct tu-entry use written where)
 (defstruct mctx (defined nil) (start nil))
 
@@ -224,8 +224,8 @@ malformed when their memory turns out to be an i32 memory.")
 ;;; Types
 
 (defun parse-heap-type (c)
-  "A heap type: func or extern (a keyword), or a type index (an idx resolved in
-the type space)."
+  "A heap type: an abstract one (a keyword of *HEAP-TYPES*), or a type index (an
+idx resolved in the type space)."
   (let ((item (cpeek c)))
     (cond ((and (kw-p item) (lookup-keyword (tok-text item) *heap-types*))
            (cnext c)
@@ -243,21 +243,35 @@ the type space)."
     (make-instance 'ref-type :nullable nullable :heap-type heap)))
 
 (defun parse-val-type (c &optional (table *val-types*))
+  "A value type from C: a (ref ...) group, a shorthand reference type, or a
+keyword of TABLE."
   (let ((item (cnext c)))
-    (if (head-p item "ref")
-        (parse-ref-type-group item)
-        (let ((designator (and (kw-p item) (lookup-keyword (tok-text item) table))))
-          (unless designator
-            (syntax-error-at (or item (cur-end c)) "unexpected token ~A: expected a value type"
-                             (item-text item)))
-          (make-val-type designator)))))
+    (cond ((head-p item "ref") (parse-ref-type-group item))
+          ((and (kw-p item) (lookup-keyword (tok-text item) *ref-shorthands*))
+           (make-instance 'ref-type :nullable t
+                                    :heap-type (lookup-keyword (tok-text item) *ref-shorthands*)))
+          (t
+           (let ((designator (and (kw-p item) (lookup-keyword (tok-text item) table))))
+             (unless designator
+               (syntax-error-at (or item (cur-end c)) "unexpected token ~A: expected a value type"
+                                (item-text item)))
+             (make-val-type designator))))))
 
 (defparameter *ref-types* '(("funcref" . :funcref) ("externref" . :externref)))
 
 (defun ref-type-kw-p (item)
-  "ITEM starts a reference type: funcref, externref or a (ref ...) group."
-  (or (and (kw-p item) (lookup-keyword (tok-text item) *ref-types*) t)
+  "ITEM starts a reference type: a shorthand such as funcref or anyref, or a
+(ref ...) group."
+  (or (and (kw-p item) (lookup-keyword (tok-text item) *ref-shorthands*) t)
       (head-p item "ref")))
+
+(defun parse-ref-type (c)
+  "A reference type from C: a shorthand or a (ref ...) group."
+  (let ((item (cpeek c)))
+    (unless (ref-type-kw-p item)
+      (syntax-error-at (or item (cur-end c)) "unexpected token ~A: expected a reference type"
+                       (item-text item)))
+    (parse-val-type c)))
 
 (defun parse-params-results (c names)
   (let ((params '()) (results '()))
@@ -375,7 +389,8 @@ any TABLE (3.0 reads a table size past 2^32-1; the validator refuses it)."
 (defun find-op-or-fail (tok)
   (let ((info (find-op (tok-text tok))))
     (when (or (null info)
-              (and (eq (op-info-imm info) :ref-extern) (not *wast*)))
+              (and (eq (op-info-imm info) :ref-extern) (not *wast*))
+              (and (eq (op-info-imm info) :wast-pattern) (not *wast-result*)))
       (syntax-error-at tok "unknown operator ~A" (tok-text tok)))
     info))
 
@@ -672,6 +687,20 @@ number followed by another number or by offset= / align=."
   (cpeek c)
   (find-if-not #'comment-tok-p (cdr (cur-items c))))
 
+(defun parse-field-idx (c owner)
+  "A field index of the struct type OWNER (an idx): a number, or a $name resolved
+against that struct's field names after the types are known."
+  (let ((item (cnext c)))
+    (unless (idx-tok-p item)
+      (syntax-error-at (or item (cur-end c)) "unexpected token ~A: expected a field index"
+                       (item-text item)))
+    (if (eq (tok-kind item) :num)
+        (idx-from-tok item :field)
+        (let ((idx (make-idx nil :name (tok-text item))))
+          (push (make-ref :idx idx :space :field :name (tok-text item) :where item :owner owner)
+                *refs*)
+          idx))))
+
 (defun parse-immediates (info c)
   (ecase (op-info-imm info)
     (:none '())
@@ -739,7 +768,24 @@ number followed by another number or by offset= / align=."
      (if (and (idx-tok-p (cpeek c)) (idx-tok-p (second-item c)))
          (list (parse-idx c :memory) (parse-idx c :data))
          (list (make-idx 0) (parse-idx c :data))))
-    (:ref-extern (list (parse-u32 c)))))
+    (:ref-extern (if (and *wast-result* (null (cpeek c)))
+                     '()
+                     (list (parse-u32 c))))
+    (:wast-pattern '())
+    (:type-field (let ((type (parse-idx c :type)))
+                   (list type (parse-field-idx c type))))
+    (:type-n (let ((type (parse-idx c :type)))
+               (list type (parse-u32 c))))
+    (:type-data (let ((type (parse-idx c :type)))
+                  (list type (parse-idx c :data))))
+    (:type-elem (let ((type (parse-idx c :type)))
+                  (list type (parse-idx c :elem))))
+    (:type-type (let ((type (parse-idx c :type)))
+                  (list type (parse-idx c :type))))
+    (:ref-type (list (parse-ref-type c)))
+    (:br-cast (let ((label (parse-label c)))
+                (let ((rt1 (parse-ref-type c)))
+                  (list label rt1 (parse-ref-type c)))))))
 
 (defun make-ref-func (idx)
   (make-instance 'instruction :op :ref.func :args (list idx)))
@@ -792,20 +838,98 @@ number followed by another number or by offset= / align=."
   (loop while (idx-tok-p (cpeek c))
         collect (list (make-ref-func (parse-idx c :func)))))
 
+(defun parse-storage-type (c)
+  "A storage type: i8, i16 (packed, fields only) or a value type."
+  (let ((item (cpeek c)))
+    (cond ((kw-p item "i8") (cnext c) :i8)
+          ((kw-p item "i16") (cnext c) :i16)
+          (t (parse-val-type c)))))
+
+(defun parse-field-type (c name)
+  "A field type named NAME: a storage type or (mut storagetype)."
+  (if (head-p (cpeek c) "mut")
+      (let* ((gc (enter (cnext c)))
+             (storage (parse-storage-type gc)))
+        (expect-end gc)
+        (make-instance 'field-type :name name :storage storage :mutable t))
+      (make-instance 'field-type :name name :storage (parse-storage-type c) :mutable nil)))
+
+(defun parse-struct-fields (c)
+  "The fields of a struct type: (field $x ft) one named field, (field ft*) any
+number of anonymous ones. A name used twice is malformed."
+  (let ((fields '())
+        (names '()))
+    (loop while (head-p (cpeek c) "field")
+          do (let* ((gc (enter (cnext c)))
+                    (id (opt-id gc)))
+               (if id
+                   (progn
+                     (when (member (tok-text id) names :test #'string=)
+                       (syntax-error-at id "duplicate field $~A" (tok-text id)))
+                     (push (tok-text id) names)
+                     (push (parse-field-type gc (tok-text id)) fields)
+                     (expect-end gc))
+                   (loop while (cpeek gc)
+                         do (push (parse-field-type gc nil) fields)))))
+    (nreverse fields)))
+
+(defun parse-comp-type (group)
+  "The composite type of GROUP: (func ...), (struct ...) or (array ft)."
+  (unless (or (head-p group "func") (head-p group "struct") (head-p group "array"))
+    (syntax-error-at group "unexpected token ~A: expected (func ...), (struct ...) or (array ...)"
+                     (item-text (if (grp-p group) (group-head group) group))))
+  (let ((gc (enter group)))
+    (prog1 (cond ((head-p group "func")
+                  (multiple-value-bind (params results) (parse-params-results gc t)
+                    (make-instance 'func-type :params params :results results)))
+                 ((head-p group "struct")
+                  (make-instance 'struct-type :fields (parse-struct-fields gc)))
+                 (t (make-instance 'array-type :field (parse-field-type gc nil))))
+      (expect-end gc))))
+
+(defun parse-sub-type (group)
+  "Values: final, supertypes (a list of idx) and the composite type of GROUP, a
+(sub final? idx* comptype) or a bare composite type (final, no supertypes)."
+  (if (head-p group "sub")
+      (let* ((gc (enter group))
+             (final (when (kw-p (cpeek gc) "final") (cnext gc) t))
+             (supertypes (loop while (idx-tok-p (cpeek gc)) collect (parse-idx gc :type)))
+             (item (cnext gc)))
+        (unless (grp-p item)
+          (syntax-error-at (or item (cur-end gc)) "unexpected token ~A: expected a composite type"
+                           (item-text item)))
+        (let ((comp (parse-comp-type item)))
+          (expect-end gc)
+          (values final supertypes comp)))
+      (values t nil (parse-comp-type group))))
+
 (defun parse-type-field (c)
+  "(type $t? T): T a composite type (func, struct, array) or (sub final? idx*
+comptype)."
   (let* ((id (opt-id c))
          (group (cnext c)))
-    (unless (head-p group "func")
+    (unless (grp-p group)
       (syntax-error-at (or group (cur-end c)) "unexpected token ~A: expected (func ...)"
                        (item-text group)))
-    (let ((gc (enter group)))
-      (multiple-value-bind (params results) (parse-params-results gc t)
-        (expect-end gc)
-        (list (note-def (make-instance 'type-def
-                                       :name (id-name id)
-                                       :sig (make-instance 'func-type :params params
-                                                                      :results results))
-                        id))))))
+    (multiple-value-bind (final supertypes comp) (parse-sub-type group)
+      (list (note-def (make-instance 'type-def :name (id-name id) :sig comp
+                                               :final final :supertypes supertypes)
+                      id)))))
+
+(defun parse-rec-field (c)
+  "(rec (type ...)*): one rec-group node; each member keeps its own comments."
+  (let ((types '()))
+    (loop for item = (cpeek c)
+          while item
+          do (unless (head-p item "type") (unexpected item))
+             (let* ((leading (drain))
+                    (gc (enter (cnext c)))
+                    (def (first (parse-type-field gc))))
+               (expect-end gc)
+               (setf (slot-value def 'comments) leading
+                     (slot-value def 'trailing-comments) (drain))
+               (push def types)))
+    (list (make-instance 'rec-group :types (nreverse types)))))
 
 (defun check-duplicate-locals (use locals where)
   (let ((names (remove nil (append (mapcar #'car (type-use-params use))
@@ -872,8 +996,7 @@ number followed by another number or by offset= / align=."
                                         :offset (zero-offset address-type)
                                         :ref-type (let ((heap (ref-type-heap-type ref-type)))
                                                     (if (keywordp heap)
-                                                        (make-val-type
-                                                         (if (eq heap :func) :funcref :externref))
+                                                        (make-instance 'ref-type :nullable t :heap-type heap)
                                                         ref-type))
                                         :items items))))))
       (t
@@ -1089,6 +1212,7 @@ number followed by another number or by offset= / align=."
                          (syntax-error-at (or head group) "unexpected token ~A: expected a module field"
                                           (item-text head)))
                         ((string= text "type") (parse-type-field c))
+                        ((string= text "rec") (parse-rec-field c))
                         ((string= text "func") (parse-func-field c ctx group))
                         ((string= text "table") (parse-table-field c ctx))
                         ((string= text "memory") (parse-memory-field c ctx))
@@ -1190,6 +1314,7 @@ second NEW of that name stays a duplicate."
       (dolist (field fields)
         (typecase field
           (type-def (add :type field))
+          (rec-group (dolist (def (rec-group-types field)) (add :type def)))
           (wasm-import (add (import-kind field) (import-desc field)))
           (func (add :func field))
           (table (add :table field))
@@ -1212,6 +1337,14 @@ second NEW of that name stays a duplicate."
                             (append (mapcar #'car (type-use-params (func-type-use func)))
                                     (mapcar #'car (func-locals func)))
                             :test #'equal))))
+          ((eq (ref-space ref) :field)
+           (let* ((types (car (gethash :type spaces)))
+                  (n (idx-value (ref-owner ref)))
+                  (def (and types (integerp n) (< -1 n (length types)) (aref types n)))
+                  (comp (and def (type-def-type def))))
+             (and (typep comp 'struct-type)
+                  (position (ref-name ref) (struct-type-fields comp)
+                            :key #'field-type-name :test #'equal))))
           (t (and entry (gethash (ref-name ref) (cdr entry)))))))
 
 (defun index-name (space index spaces func)
@@ -1266,7 +1399,12 @@ names they were written with ignored)."
          (index (idx-value (type-use-index use)))
          (types (car (gethash :type spaces)))
          (def (and types (< index (length types)) (aref types index))))
-    (cond (def
+    (cond ((and def (not (typep (type-def-type def) 'func-type)))
+           ;; a struct or array type: the validator refuses the use
+           (when (tu-entry-written entry)
+             (syntax-error-at (tu-entry-where entry) "inline function type does not match its (type ~A)"
+                              index)))
+          (def
            (let ((sig (type-def-type def)))
              (if (tu-entry-written entry)
                  (unless (and (same-val-types-p (mapcar #'cdr (type-use-params use))
@@ -1292,10 +1430,13 @@ an i32 constant. An unknown memory is left to the validator."
 
 (defun resolve (fields refs uses &optional wide)
   "Resolve REFS and fill USES against the index spaces of FIELDS, then check
-the WIDE memarg offsets against the address type of their memory."
+the WIDE memarg offsets against the address type of their memory. Field names
+resolve after the type indices they belong to."
   (let ((spaces (index-spaces fields)))
     (dolist (ref refs)
-      (unless (eq (ref-space ref) :local) (resolve-ref ref spaces)))
+      (unless (member (ref-space ref) '(:local :field)) (resolve-ref ref spaces)))
+    (dolist (ref refs)
+      (when (eq (ref-space ref) :field) (resolve-ref ref spaces)))
     (dolist (entry uses)
       (fill-type-use entry spaces))
     (dolist (ref refs)

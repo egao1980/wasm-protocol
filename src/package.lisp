@@ -259,6 +259,28 @@
    #:wasm-exception-object
    #:wasm-exception-tag
    #:wasm-exception-values
-   #:tag-extern-name))
+   #:tag-extern-name
+   #:struct-type
+   #:struct-type-fields
+   #:array-type
+   #:array-type-field
+   #:field-type
+   #:field-type-name
+   #:field-type-storage
+   #:field-type-mutable
+   #:rec-group
+   #:rec-group-types
+   #:gc-struct
+   #:gc-array
+   #:i31
+   #:make-i31
+   #:i31-value
+   #:gc-struct-type
+   #:gc-struct-field
+   #:gc-array-type
+   #:gc-array-length
+   #:gc-array-element
+   #:wasm-cast-failure
+   #:wasm-array-out-of-bounds))
 
 (in-package #:wasm-protocol)

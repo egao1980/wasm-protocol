@@ -57,6 +57,10 @@ wasm-stop) is the call stopped."))
 (define-trap wasm-null-reference wasm-trap "null reference")
 (define-trap wasm-null-function-reference wasm-trap "null function reference")
 
+(define-trap wasm-cast-failure wasm-trap "cast failure")
+
+(define-trap wasm-array-out-of-bounds wasm-out-of-bounds "out of bounds array access")
+
 (define-condition wasm-exhaustion (wasm-trap)
   ((default-message :initform "exhaustion"))
   (:documentation "A call ran out of a bounded resource: depth or fuel."))

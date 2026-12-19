@@ -12,7 +12,7 @@
 ;;; Plain values
 
 (defun out-heap-type (sink heap node)
-  "Heap type HEAP as an s33: 0x70 func, 0x6F extern, else its type index."
+  "Heap type HEAP as an s33: an abstract heap type's byte, else its type index."
   (cond ((typep heap 'idx)
          (let ((n (idx-value heap)))
            (unless (and (integerp n) (<= 0 n #xFFFFFFFF))
@@ -23,14 +23,18 @@
         (t (encode-error node "heap type ~S has no encoding" heap))))
 
 (defun out-vt (sink type node)
-  "Value TYPE: its byte; funcref / externref short, other reference types 0x63
-(nullable) or 0x64 (non-null) and the heap type."
-  (let ((designator (and type (val-type-designator type))))
-    (cond (designator (out-byte sink (car (rassoc designator *val-type-bytes*))))
-          ((typep type 'ref-type)
-           (out-byte sink (if (ref-type-nullable type) #x63 #x64))
-           (out-heap-type sink (ref-type-heap-type type) node))
-          (t (encode-error node "value type ~A has no encoding" type)))))
+  "Value TYPE: a number type's byte; a nullable reference to an abstract heap
+type as that heap type's byte alone, other reference types 0x63 (nullable) or
+0x64 (non-null) and the heap type."
+  (typecase type
+    (num-type (out-byte sink (car (rassoc (num-type-kind type) *val-type-bytes*))))
+    (ref-type
+     (let ((heap (ref-type-heap-type type)))
+       (if (and (ref-type-nullable type) (keywordp heap) (rassoc heap *heap-type-bytes*))
+           (out-byte sink (car (rassoc heap *heap-type-bytes*)))
+           (progn (out-byte sink (if (ref-type-nullable type) #x63 #x64))
+             (out-heap-type sink heap node)))))
+    (t (encode-error node "value type ~A has no encoding" type))))
 
 (defun out-ref-type (sink type node)
   (unless (typep type 'ref-type)
@@ -81,24 +85,35 @@
            (null (type-use-params use))
            (<= (length (type-use-results use)) 1))))
 
+(defun implicit-candidates (fields)
+  "The explicit type-defs of FIELDS an inline type use may resolve to: the bare
+function types, (sub ...) ones included. A type inside a written (rec ...) is
+not one. This is how the wat crate numbers them (wasmtime 51, the reference)."
+  (loop for f in fields
+        when (and (typep f 'type-def) (typep (type-def-type f) 'func-type))
+          collect f))
+
 (defun assign-types (fields)
-  "Values: the list of (params . results) val-type lists of the type section and
-the type-use -> index table."
-  (let ((types (make-array 8 :adjustable t :fill-pointer 0))
-        (table (make-hash-table :test 'eq)))
-    (dolist (field fields)
-      (when (typep field 'type-def)
-        (let ((sig (type-def-type field)))
-          (vector-push-extend (cons (mapcar #'cdr (func-type-params sig))
-                                    (func-type-results sig))
-                              types))))
-    (labels ((index-of (params results)
-               (or (position-if (lambda (entry)
-                                  (and (same-val-types-p (car entry) params)
-                                       (same-val-types-p (cdr entry) results)))
-                                types)
+  "Values: the entries of the type index space of FIELDS, a list: its type-defs
+(rec groups flattened), then a (params . results) val-type list pair per
+implicit type; and the type-use -> index table."
+  (let* ((defs (type-defs-of fields))
+         (candidates (implicit-candidates fields))
+         (types (make-array (max 8 (length defs)) :adjustable t :fill-pointer 0))
+         (table (make-hash-table :test 'eq)))
+    (dolist (def defs) (vector-push-extend def types))
+    (labels ((entry-matches-p (entry params results)
+               (if (consp entry)
+                   (and (same-val-types-p (car entry) params)
+                        (same-val-types-p (cdr entry) results))
+                   (and (member entry candidates :test #'eq)
+                        (let ((sig (type-def-type entry)))
+                          (and (same-val-types-p (mapcar #'cdr (func-type-params sig)) params)
+                               (same-val-types-p (func-type-results sig) results))))))
+             (index-of (params results)
+               (or (position-if (lambda (entry) (entry-matches-p entry params results)) types)
                    (progn (vector-push-extend (cons params results) types)
-                          (1- (fill-pointer types)))))
+                     (1- (fill-pointer types)))))
              (visit-use (use)
                (when use
                  (setf (gethash use table)
@@ -128,6 +143,48 @@ the type-use -> index table."
 (defun type-index-of (use node)
   (or (and use (gethash use *type-index*))
       (encode-error node "type use without a type index")))
+
+(defun out-field-type (sink field node)
+  (case (field-type-storage field)
+    (:i8 (out-byte sink #x78))
+    (:i16 (out-byte sink #x77))
+    (t (out-vt sink (field-type-storage field) node)))
+  (out-byte sink (if (field-type-mutable field) 1 0)))
+
+(defun out-comp-type (sink comp node)
+  (etypecase comp
+    (func-type
+     (out-byte sink #x60)
+     (out-vec sink (mapcar #'cdr (func-type-params comp)) (lambda (vt) (out-vt sink vt node)))
+     (out-vec sink (func-type-results comp) (lambda (vt) (out-vt sink vt node))))
+    (struct-type
+     (out-byte sink #x5F)
+     (out-vec sink (struct-type-fields comp) (lambda (f) (out-field-type sink f node))))
+    (array-type
+     (out-byte sink #x5E)
+     (out-field-type sink (array-type-field comp) node))))
+
+(defun out-sub-type (sink def)
+  "DEF as a subtype: bare when final with no supertypes, else 0x4F (final) or
+0x50 and the supertype indices."
+  (let ((supers (type-def-supertypes def)))
+    (unless (and (type-def-final def) (null supers))
+      (out-byte sink (if (type-def-final def) #x4F #x50))
+      (out-vec sink supers (lambda (idx) (out-idx sink idx))))
+    (out-comp-type sink (type-def-type def) def)))
+
+(defun out-type-entry (sink entry node)
+  "One entry of the type section: a type-def, a rec-group (0x4E, whatever its
+size) or an implicit (params . results)."
+  (etypecase entry
+    (type-def (out-sub-type sink entry))
+    (rec-group
+     (out-byte sink #x4E)
+     (out-vec sink (rec-group-types entry) (lambda (def) (out-sub-type sink def))))
+    (cons
+     (out-byte sink #x60)
+     (out-vec sink (car entry) (lambda (vt) (out-vt sink vt node)))
+     (out-vec sink (cdr entry) (lambda (vt) (out-vt sink vt node))))))
 
 ;;; Instructions
 
@@ -190,7 +247,15 @@ the type-use -> index table."
            (progn (out-byte sink #x1C)
                   (out-vec sink (first args) (lambda (type) (out-vt sink type insn))))
            (out-byte sink #x1B)))
-      (:ref-extern (encode-error insn "ref.extern has no binary encoding"))
+      ((:ref-extern :wast-pattern)
+       (encode-error insn "~(~A~) has no binary encoding" op))
+      (:ref-type
+       (let ((type (first args)))
+         (unless (typep type 'ref-type)
+           (encode-error insn "~(~A~) argument ~S is not a reference type" op type))
+         (out-byte sink #xFB)
+         (out-u sink (+ (cdr (gethash op *opcode-by-op*)) (if (ref-type-nullable type) 1 0)))
+         (out-heap-type sink (ref-type-heap-type type) insn)))
       (t
        (out-opcode sink insn)
        (ecase (op-info-imm info)
@@ -213,6 +278,18 @@ the type-use -> index table."
           (out-byte sink #x0B))
          ((:label :func :local :global :elem :data :table :type :tag)
           (out-idx sink (first args)))
+         ((:type-field :type-data :type-elem :type-type)
+          (out-idx sink (first args))
+          (out-idx sink (second args)))
+         (:type-n
+          (out-idx sink (first args))
+          (out-u sink (second args)))
+         (:br-cast
+          (destructuring-bind (label rt1 rt2) args
+            (out-byte sink (logior (if (ref-type-nullable rt1) 1 0) (if (ref-type-nullable rt2) 2 0)))
+            (out-idx sink label)
+            (out-heap-type sink (ref-type-heap-type rt1) insn)
+            (out-heap-type sink (ref-type-heap-type rt2) insn)))
          (:br-table
           (let ((labels (butlast args)))
             (out-vec sink labels (lambda (idx) (out-idx sink idx)))
@@ -245,7 +322,8 @@ the type-use -> index table."
 
 (defun uses-data-count-p (instrs)
   (dolist (insn instrs nil)
-    (when (or (member (instruction-op insn) '(:memory.init :data.drop))
+    (when (or (member (instruction-op insn)
+                      '(:memory.init :data.drop :array.new_data :array.init_data))
               (uses-data-count-p (instruction-body insn))
               (uses-data-count-p (instruction-else insn)))
       (return t))))
@@ -384,7 +462,7 @@ the type-use -> index table."
   (let* ((fields (module-fields module))
          (funcs (binary-func-space fields))
          (defined (remove-if-not (lambda (f) (typep f 'func)) fields))
-         (types (remove-if-not (lambda (f) (typep f 'type-def)) fields))
+         (types (type-defs-of fields))
          (sink (make-sink))
          (any nil))
     (flet ((sub (id function)
@@ -424,10 +502,16 @@ the type-use -> index table."
                      #'elem-name))
       (sub 9 (direct (remove-if-not (lambda (f) (typep f 'data-segment)) fields)
                      #'data-name))
+      (sub 10 (indirect (indirect-map types (lambda (td)
+                                              (let ((comp (type-def-type td)))
+                                                (and (typep comp 'struct-type)
+                                                     (name-map (struct-type-fields comp)
+                                                               #'field-type-name)))))))
       (sub 11 (direct (kind-space fields :tag 'tag) #'tag-name))
       (sub 12 (indirect (indirect-map types (lambda (td)
-                                              (name-map (func-type-params (type-def-type td))
-                                                        #'car))))))
+                                              (let ((sig (type-def-type td)))
+                                                (and (typep sig 'func-type)
+                                                     (name-map (func-type-params sig) #'car))))))))
     (and any (sink-octets sink))))
 
 ;;; The comments section
@@ -482,7 +566,9 @@ the custom-section fields in written order."
                  (element-segment :elem) (data-segment :data) (custom-section :custom))))
       (note (list 0) (target 0) module)
       (let ((counters (make-hash-table :test 'eq)))
-        (dolist (field fields)
+        (dolist (field (loop for f in fields
+                             if (typep f 'rec-group) append (rec-group-types f)
+                               else collect f))
           (let* ((section (section-of field))
                  (byte (cdr (assoc section *comment-section-bytes*)))
                  (index (if (eq section :custom)
@@ -570,13 +656,11 @@ the custom-section fields in written order."
                    (section (slot)
                      (ecase slot
                        (:type
-                        (when types
-                          (out-section sink 1 (lambda (s)
-                                                (out-vec s types
-                                                         (lambda (entry)
-                                                           (out-byte s #x60)
-                                                           (out-vec s (car entry) (lambda (vt) (out-vt s vt module)))
-                                                           (out-vec s (cdr entry) (lambda (vt) (out-vt s vt module)))))))))
+                        (let ((entries (append (remove-if-not (lambda (f) (typep f '(or type-def rec-group))) fields)
+                                               (nthcdr (length (type-defs-of fields)) types))))
+                          (when entries
+                            (out-section sink 1 (lambda (s)
+                                                  (out-vec s entries (lambda (entry) (out-type-entry s entry module))))))))
                        (:import
                         (when imports
                           (out-section sink 2 (lambda (s) (out-vec s imports (lambda (i) (out-import s i)))))))
