@@ -289,6 +289,61 @@ wasm-link-error message."
         (ok (eq leaf (value-type-identity leaf-object)) "an engine method")
         (ok (null (value-type-identity host)) "NIL by default")))))
 
+(defstruct (tid-struct (:include gc-struct) (:constructor make-tid-struct (def fields identity)))
+  "A stub engine struct: its type definition, field values and identity (or NIL)."
+  def fields identity)
+
+(defmethod gc-struct-type ((s tid-struct)) (tid-struct-def s))
+(defmethod gc-struct-field ((s tid-struct) i) (nth i (tid-struct-fields s)))
+(defmethod value-type-identity ((s tid-struct)) (tid-struct-identity s))
+
+(defstruct (tid-array (:include gc-array) (:constructor make-tid-array ())))
+
+(deftest identity-to-wasm-value-context
+  ;; #42: a concrete reference type read in its context checks the value's kind,
+  ;; or its identity when it has one; with no context any GC object fits.
+  (let* ((module (m "(module (type $s (struct)) (type $a (array i8)) (type $t (struct (field i32))) (func (param (ref $s) (ref $a))))"))
+         (ids (module-type-identities module))
+         (f (find-if (lambda (x) (typep x 'func)) (module-fields module)))
+         (types (mapcar #'cdr (type-use-params (func-type-use f))))
+         (ref-s (first types))
+         (ref-a (second types))
+         (plain (make-tid-struct nil '() nil))
+         (array (make-tid-array))
+         (same (make-tid-struct nil '() (svref ids 0)))
+         (other (make-tid-struct nil '() (svref ids 2))))
+    (flet ((fits (value type &optional context)
+             (handler-case (progn (to-wasm-value value type context) t)
+               (wasm-value-error () nil))))
+      (ok (fits plain ref-a) "no context: a struct passes for an array type (the engine checks)")
+      (ok (fits plain ref-s module) "a struct with no identity fits a struct type")
+      (ok (not (fits plain ref-a module)) "a struct is refused for an array type")
+      (ok (fits array ref-a module) "an array fits an array type")
+      (ok (not (fits array ref-s module)) "an array is refused for a struct type")
+      (ok (fits same ref-s module) "a struct of that very type fits")
+      (ok (not (fits other ref-s module)) "a struct of another struct type is refused by identity"))))
+
+(deftest identity-snapshot-gc-constant
+  ;; #42: a struct made by another module is saved with this module's equivalent
+  ;; type; one reachable twice, or with no identity, has no constant form.
+  (let* ((other (m "(module (type $p (struct (field i32))))"))
+         (def (first (module-types other)))
+         (id (svref (module-type-identities other) 0))
+         (instance (make-instance 'wasm-instance
+                                  :module (m "(module (type $f (func)) (type $q (struct (field i32))))")))
+         (space (wasm-protocol::make-func-space instance))
+         (s (make-tid-struct def '(7) id))
+         (insns (wasm-protocol::gc-value-constant s space)))
+    (ok (equal '(:i32.const :struct.new) (mapcar #'instruction-op insns))
+        "field constants, then struct.new")
+    (ok (eql 1 (idx-value (first (instruction-args (second insns)))))
+        "struct.new names the equivalent type $q (index 1)")
+    (ok (null (wasm-protocol::gc-value-constant s space))
+        "the same struct reached a second time has no constant form")
+    (ok (null (wasm-protocol::gc-value-constant (make-tid-struct def '(7) nil)
+                                                (wasm-protocol::make-func-space instance)))
+        "a foreign struct with no identity has no constant form")))
+
 ;;; No exponential walk (#41)
 
 (defun tid-chain-text (n)
@@ -341,6 +396,26 @@ type over the last one and a function import of that type."
                       (make-instance 'tid-plain-func
                                      :type (svref (module-type-space (m "(module (type (func)))")) 0))))
       "an extern with no identity: the structural comparison"))
+
+(deftest identity-link-cache
+  ;; #48: linking computes each module's type space and identities once, not once
+  ;; per import.
+  (let* ((ft (mapcar #'type-def-type
+                     (module-types (m "(module (type (func (param i32))) (type (func (param i64))))"))))
+         (module (m "(module (type $a (func (param i32))) (type $b (func (param i64))) (import `m` `f` (func (type $a))) (import `m` `g` (func (type $b))) (import `m` `h` (func (param i32))))"))
+         (externs (list (cons "f" (make-host-function (first ft) #'identity))
+                        (cons "g" (make-host-function (second ft) #'identity))
+                        (cons "h" (make-host-function (first ft) #'identity))))
+         (ids (make-hash-table :test 'eq))
+         (uses (make-hash-table :test 'eq)))
+    (let ((wasm-protocol::*identity-cache* ids)
+          (wasm-protocol::*type-use-cache* uses))
+      (ok (instantiate (make-instance 'tid-engine) module :imports (list (cons "m" externs)))
+          "three function imports link by identity"))
+    (ok (= 1 (hash-table-count uses)) "one use table: the importing module's")
+    (ok (gethash module ids) "the importing module's identities are cached")
+    (ok (eq (svref (gethash module ids) 0) (extern-type-identity (cdr (first externs))))
+        "the cached identities are the canonical ones")))
 
 ;;; Threads
 

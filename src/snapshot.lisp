@@ -141,15 +141,26 @@ one reached twice (shared, or a cycle) has no constant form."
              (t nil))))))
 
 (defun gc-value-constant (value space)
-  "The constant instructions building the i31, struct or array VALUE, or NIL."
+  "The constant instructions building the i31, struct or array VALUE, or NIL.
+A struct or array is found by its type definition in the instance's module, else
+by its identity (VALUE-TYPE-IDENTITY) among that module's types. NIL also for a
+struct or array reachable twice from the values being saved: a constant would
+build two copies where the instance has one object, so EQ-ness would be lost; the
+caller signals WASM-SNAPSHOT-VALUE-ERROR, and USE-NULL saves ref.null instead."
   (flet ((op (op &rest args) (make-instance 'instruction :op op :args args))
          (field-insns (field element)
            (let ((storage (field-type-storage field)))
              (if (keywordp storage)
                  (list (const-insn :i32.const (wasm-signed element 32)))
                  (value-constant element storage space))))
-         (type-index (def)
-           (position def (module-types (instance-module (func-space-instance space))))))
+         (type-index (def gc-value)
+           ;; The definition itself, else the same canonical type in this module (a
+           ;; struct or array made by another module, #42).
+           (let ((module (instance-module (func-space-instance space))))
+             (or (position def (module-types module))
+                 (let ((id (value-type-identity gc-value)))
+                   (and id (position id (context-identities module)
+                                     :end (length (module-types module)))))))))
     (cond ((typep value 'i31)
            (list (const-insn :i32.const (i31-value value)) (op :ref.i31)))
           ((gethash value (func-space-seen space)) nil)
@@ -157,14 +168,14 @@ one reached twice (shared, or a cycle) has no constant form."
            (setf (gethash value (func-space-seen space)) t)
            (if (typep value 'gc-struct)
                (let* ((def (gc-struct-type value))
-                      (k (type-index def))
+                      (k (type-index def value))
                       (parts (and k (loop for field in (struct-type-fields (type-def-type def))
                                           for i from 0
                                           collect (or (field-insns field (gc-struct-field value i))
                                                       (return-from gc-value-constant nil))))))
                  (and k (append (apply #'append parts) (list (op :struct.new (make-idx k))))))
                (let* ((def (gc-array-type value))
-                      (k (type-index def))
+                      (k (type-index def value))
                       (field (array-type-field (type-def-type def)))
                       (n (gc-array-length value))
                       (parts (and k (loop for i below n

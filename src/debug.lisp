@@ -117,7 +117,9 @@ value and must not specialise VALUE or LOCAL."))
 
 (defmethod (setf frame-local) :around (value (frame wasm-frame) local)
   (let ((n (frame-local-index frame local)))
-    (call-next-method (to-wasm-value value (nth n (frame-local-types frame))) frame n)))
+    (call-next-method (to-wasm-value value (nth n (frame-local-types frame))
+                                     (instance-module (frame-instance frame)))
+                      frame n)))
 
 (defun frame-func-index (frame)
   "An idx of FRAME's func in its instance's function index space (imports
@@ -306,9 +308,10 @@ side's types are read in its own context."
   (when replaces
     (let ((new-ctx (make-context (merge-fields (module-fields module) fields replaces) module))
           (old-ctx (make-context (module-fields module) module)))
-      (loop for (new . old) in replaces
-            when (live-type-changed-p new old new-ctx old-ctx)
-              do (access-error instance "type of a live field cannot change")))))
+      (with-identity-caches
+          (loop for (new . old) in replaces
+                      when (live-type-changed-p new old new-ctx old-ctx)
+                        do (access-error instance "type of a live field cannot change"))))))
 
 (defgeneric redefine-fields (instance source &key replaces)
   (:documentation "Add or redefine fields of the live INSTANCE. SOURCE: WAT module
@@ -318,7 +321,9 @@ imports, starts and type changes (wasm-access-error), validates, then calls
 ENGINE-REDEFINE-FIELDS with a fresh merged module, which becomes the instance's
 module. A wasm-trap signalled by the engine (an active segment out of bounds)
 makes the merged module the instance's module before any handler runs; any
-other error leaves the old one. Returns the fields.")
+other error leaves the old one. Returns the fields. A type inside a (rec ...)
+group cannot be redefined: a group has no name to replace, and a type name it
+repeats is a duplicate (wat-syntax-error); add the new types under new names.")
   (:method (instance source &key replaces)
     (declare (ignore instance source replaces))
     (reserved-not-supported 'redefine-fields))

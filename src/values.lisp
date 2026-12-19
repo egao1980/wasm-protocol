@@ -212,20 +212,35 @@ exception, or a host object as :any, against the heap-type order."
     ((:none :nofunc :noextern :noexn :bot) nil)
     (t (heap-type-subtype-p (value-heap-type value) heap))))
 
-(defun ref-value-fits-p (value heap)
+(defun value-ref-kind (value)
+  "The composite kind (:func, :struct or :array) of a function, struct or array
+VALUE, else NIL."
+  (typecase value
+    (function-extern :func)
+    (gc-struct :struct)
+    (gc-array :array)))
+
+(defun ref-value-fits-p (value heap &optional context)
   "Non-null VALUE is a reference of heap type HEAP, a keyword or a type index.
-A type index (no type context here) takes any function, struct or array: its
-exact type is the engine's to check."
+A type index is read in CONTEXT (a wasm-module or a vector of type-defs): VALUE
+with an identity (VALUE-TYPE-IDENTITY) must match it, one without must be of its
+kind. With no CONTEXT, or an index CONTEXT does not define, any function, struct
+or array fits: its exact type is the engine's to check."
   (if (typep heap 'idx)
-      (typep value '(or function-extern gc-struct gc-array))
+      (let ((target (and context (heap-identity heap context))))
+        (cond ((null target) (and (value-ref-kind value) t))
+              ((value-type-identity value) (ref-value-matches-p value target))
+              (t (eq (value-ref-kind value) (canonical-type-kind target)))))
       (ref-value-matches-p value heap)))
 
-(defun to-wasm-value (value type)
+(defun to-wasm-value (value type &optional context)
   "VALUE as a wasm value of TYPE (a val-type or :i32 :i64 :f32 :f64 :v128
 :funcref :externref :exnref). A v128 is one unsigned integer below 2^128, lane 0
 in the low bits; integers down to -2^127 are taken modulo 2^128. An exnref is
-:null or an exception-object. Signals wasm-value-error when VALUE does not fit;
-an unknown designator is an error."
+:null or an exception-object. CONTEXT (a wasm-module or a vector of type-defs)
+is where a type index in TYPE is defined; without it a concrete reference type
+takes any function, struct or array (REF-VALUE-FITS-P). Signals
+wasm-value-error when VALUE does not fit; an unknown designator is an error."
   (let ((vt (if (typep type 'val-type) type (designator-type type))))
     (flet ((type-mismatch ()
              (error 'wasm-value-error :message "type mismatch" :value value :type vt)))
@@ -252,7 +267,9 @@ an unknown designator is an error."
         (ref-type
          (if (eq value :null)
              (if (ref-type-nullable vt) value (type-mismatch))
-             (if (ref-value-fits-p value (ref-type-heap-type vt)) value (type-mismatch))))))))
+             (if (ref-value-fits-p value (ref-type-heap-type vt) context)
+                 value
+                 (type-mismatch))))))))
 
 (defun wasm-value-equal (a b)
   "Integers by =, wasm-floats by kind and bits, i31s by value, everything else
