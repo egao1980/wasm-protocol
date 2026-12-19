@@ -281,6 +281,19 @@
    #:gc-array-length
    #:gc-array-element
    #:wasm-cast-failure
-   #:wasm-array-out-of-bounds))
+   #:wasm-array-out-of-bounds
+   #:canonical-type
+   #:canonical-type-kind
+   #:canonical-type-final
+   #:canonical-type-supertype
+   #:canonical-type-depth
+   #:module-type-identities
+   #:func-type-identity
+   #:canonical-subtype-p
+   #:canonical-heap-type
+   #:heap-type-subtype-p
+   #:extern-type-identity
+   #:value-type-identity
+   #:ref-value-matches-p))
 
 (in-package #:wasm-protocol)

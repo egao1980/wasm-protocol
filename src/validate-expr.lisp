@@ -7,22 +7,12 @@
 
 ;;; Type matching
 
-;;; Closed type keys (3.0 slices 3 and 6). A heap-type index means type N of
-;;; the module it sits in; its closed key is module-free and EQUAL-comparable,
-;;; the same for iso-recursively equivalent types of any module:
-;;;   key ::= :i32 | :i64 | :f32 | :f64 | :v128 | (:ref NULLABLE HEAP)
-;;;   HEAP ::= abstract heap type keyword | TYPE | (:rec I) | :unknown
-;;;   TYPE ::= (:type (SUB ...) I), the rec group's member keys and a position
-;;;   SUB ::= (FINAL (HEAP ...) COMP), COMP (:func (KEY ...) (KEY ...)),
-;;;           (:struct ((STORAGE MUT) ...)) or (:array (STORAGE MUT))
-;;; A type refers to earlier types and its own group only, so a key is a finite
-;;; tree; (:rec I) is a reference to member I of the group it sits in.
-;;; Subtyping of defined types walks the declared supertypes by key.
+;;; A heap-type index means type N of the module it sits in. Defined types
+;;; compare by canonical type identity (type-identity.lisp): iso-recursively
+;;; equivalent types of any module are one EQ canonical-type, and subtyping of
+;;; defined types is its declared supertype chain.
 
-(defvar *type-key-cache* nil
-  "EQUAL hash table (types-vector . index) -> closed key while validating, or NIL.")
-
-(declaim (ftype function type-space check-heap-type group-key sub-key comp-key))
+(declaim (ftype function type-space check-heap-type heap-identity heap-type-subtype-p))
 
 (defun context-types (context)
   "The type space of type CONTEXT: a wasm-module, a vector of type-defs, or NIL."
@@ -30,8 +20,6 @@
     (null #())
     (vector context)
     (wasm-module (type-space (module-fields context)))))
-
-(declaim (ftype function val-key))
 
 (defun type-group-bounds (types n)
   "Values: the index of the first type of the rec group of type N of TYPES, and
@@ -49,73 +37,6 @@ the group's size. A type outside a written (rec ...) is a group of one."
                    always (eq m (aref types i))))
         (values start (length members))
         (values n 1))))
-
-(defun type-key (types n)
-  "The closed key of type N of the vector TYPES, or :UNKNOWN: (:type GROUP-KEY
-POSITION), equal for iso-recursively equivalent types of any module."
-  (if (and (integerp n) (< -1 n (length types)))
-      (let ((cache *type-key-cache*)
-            (cell (cons types n)))
-        (or (and cache (gethash cell cache))
-            (let ((key (multiple-value-bind (start size) (type-group-bounds types n)
-                         (list :type (group-key types start size) (- n start)))))
-              (when cache (setf (gethash cell cache) key))
-              key)))
-      :unknown))
-
-(defun group-key (types start size)
-  "The closed key of the rec group of SIZE types from START in TYPES: a list of
-its members' keys, a reference inside the group as (:rec I)."
-  (let* ((cache *type-key-cache*)
-         (cell (list* :group types start)))
-    (or (and cache (gethash cell cache))
-        (let ((key (loop for i from start below (+ start size)
-                         collect (sub-key types (aref types i) start size))))
-          (when cache (setf (gethash cell cache) key))
-          key))))
-
-(defun ref-key (idx types start size)
-  "The key of type index IDX inside the group of SIZE types from START."
-  (let ((m (idx-value idx)))
-    (cond ((not (integerp m)) :unknown)
-          ((and (<= start m) (< m (+ start size))) (list :rec (- m start)))
-          ((< -1 m start) (type-key types m))
-          (t :unknown))))
-
-(defun sub-key (types def start size)
-  (if (typep def 'type-def)
-      (list (and (type-def-final def) t)
-            (mapcar (lambda (s) (ref-key s types start size)) (type-def-supertypes def))
-            (comp-key (type-def-type def) types start size))
-      :unknown))
-
-(defun comp-key (comp types start size)
-  (flet ((vk (type) (val-key type types start size))
-         (fk (field)
-           (let ((storage (field-type-storage field)))
-             (list (if (keywordp storage) storage (val-key storage types start size))
-                   (and (field-type-mutable field) t)))))
-    (typecase comp
-      (func-type (list :func
-                       (mapcar (lambda (p) (vk (cdr p))) (func-type-params comp))
-                       (mapcar #'vk (func-type-results comp))))
-      (struct-type (list :struct (mapcar #'fk (struct-type-fields comp))))
-      (array-type (list :array (fk (array-type-field comp))))
-      (t :unknown))))
-
-(defun heap-key (heap types &optional start size)
-  "The closed key of heap type HEAP in TYPES; START and SIZE bound the rec group
-HEAP sits in, if any."
-  (cond ((not (typep heap 'idx)) heap)
-        (start (ref-key heap types start size))
-        (t (type-key types (idx-value heap)))))
-
-(defun val-key (type types &optional start size)
-  "The closed key of value TYPE in TYPES."
-  (etypecase type
-    (num-type (num-type-kind type))
-    (ref-type (list :ref (and (ref-type-nullable type) t)
-                    (heap-key (ref-type-heap-type type) types start size)))))
 
 (defparameter *abstract-supertypes*
   '((:none :i31 :struct :array :eq :any) (:i31 :eq :any) (:struct :eq :any)
@@ -148,46 +69,18 @@ or :exn; NIL for an unknown type index."
       ((:exn :noexn) :exn)
       (t nil))))
 
-(defun concrete-subtype-p (a a-types b b-types)
-  "Type A of A-TYPES is a subtype of type B of B-TYPES: B is equivalent to A or
-to one of A's declared supertypes, transitively."
-  (let ((target (type-key b-types b)))
-    (and (consp target)
-         (loop with n = a
-               while (and (integerp n) (< -1 n (length a-types)))
-               do (when (equal (type-key a-types n) target) (return t))
-                  (let* ((def (aref a-types n))
-                         (super (and (typep def 'type-def)
-                                     (first (type-def-supertypes def))))
-                         (m (and super (idx-value super))))
-                    (unless (and (integerp m) (< m n)) (return nil))
-                    (setf n m))
-               finally (return nil)))))
-
 (defun heap-matches-p (actual actual-context expected expected-context)
   "Heap type ACTUAL (in ACTUAL-CONTEXT) is a subtype of EXPECTED (in
-EXPECTED-CONTEXT)."
+EXPECTED-CONTEXT). Type indices compare by canonical type identity."
   (cond ((eq actual :bot) t)
         ((and (keywordp actual) (keywordp expected)) (abstract-subtype-p actual expected))
-        ((keywordp actual)
-         ;; below a type index: only the bottom of its hierarchy
-         (let ((kind (type-kind (context-types expected-context) (idx-value expected))))
-           (case kind
-             (:func (eq actual :nofunc))
-             ((:struct :array) (eq actual :none))
-             (t nil))))
-        ((keywordp expected)
-         (let ((kind (type-kind (context-types actual-context) (idx-value actual))))
-           (and kind (abstract-subtype-p kind expected))))
         ((and (eq actual-context expected-context)
+              (typep actual 'idx) (typep expected 'idx)
               (eql (idx-value actual) (idx-value expected)))
          t)
-        (t (let* ((actual-types (context-types actual-context))
-                  (expected-types (if (eq actual-context expected-context)
-                                      actual-types
-                                      (context-types expected-context))))
-             (concrete-subtype-p (idx-value actual) actual-types
-                                 (idx-value expected) expected-types)))))
+        (t (let ((a (heap-identity actual actual-context))
+                 (b (heap-identity expected expected-context)))
+             (and a b (heap-type-subtype-p a b))))))
 
 (defun ref-types-match-p (actual actual-context expected expected-context)
   (and (or (ref-type-nullable expected) (not (ref-type-nullable actual)))

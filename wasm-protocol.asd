@@ -20,6 +20,7 @@
                (:file "binary-writer")
                (:file "binary-reader")
                (:file "validate-expr")
+               (:file "type-identity")
                (:file "validate")
                (:file "values")
                (:file "engine-conditions")
