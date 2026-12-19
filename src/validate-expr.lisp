@@ -480,6 +480,36 @@ source memory."
                                  insn)
                    (push-types ctx (cdr sig))))))
 
+(defun check-tail-call (ctx insn sig)
+  "A tail call of signature SIG ((params) . (results)): the callee's results
+match the function's, its params are popped, the rest is unreachable."
+  (let ((results (vctx-return ctx)))
+    (when (eq results :unknown)
+      (invalid ctx "unknown result type" insn))
+    (unless (val-types-match-p (cdr sig) results (vctx-module ctx))
+      (invalid ctx "type mismatch" insn :expected results :actual (cdr sig)))
+    (pop-operands ctx (car sig) insn)
+    (set-unreachable ctx)))
+
+(set-checker :return_call
+             (lambda (ctx insn)
+               (check-tail-call ctx insn
+                                (func-sig ctx (ctx-ref ctx :func (first (instruction-args insn)) insn)
+                                          insn))))
+
+(set-checker :return_call_indirect
+             (lambda (ctx insn)
+               (destructuring-bind (table-idx use) (instruction-args insn)
+                 (let* ((table (ctx-ref ctx :table table-idx insn))
+                        (sig (type-use-sig ctx use insn)))
+                   (unless (val-type-matches-p (table-ref-type table) (designator-type :funcref)
+                                               (vctx-module ctx))
+                     (invalid ctx "type mismatch" insn
+                              :expected (list (designator-type :funcref))
+                              :actual (list (table-ref-type table))))
+                   (pop-operands ctx (list (address-type (table-limits table))) insn)
+                   (check-tail-call ctx insn sig)))))
+
 (set-checker :ref.null
              (lambda (ctx insn)
                (push-types ctx (list (heap-ref-type (first (instruction-args insn)))))))

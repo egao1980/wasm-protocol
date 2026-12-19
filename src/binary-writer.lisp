@@ -99,7 +99,7 @@ the type-use -> index table."
                       (unless (short-block-type-p bt) (visit-use bt)))
                     (visit-body (instruction-body insn))
                     (visit-body (instruction-else insn)))
-                   (:call_indirect (visit-use (second (instruction-args insn))))))))
+                   ((:call_indirect :return_call_indirect) (visit-use (second (instruction-args insn))))))))
       (dolist (field fields)
         (typecase field
           (wasm-import (when (eq (import-kind field) :func)

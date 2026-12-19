@@ -54,6 +54,8 @@ address operand (the address type of the instruction's memory)."
   (add-op "return" :none nil nil)
   (add-op "call" :func nil nil)
   (add-op "call_indirect" :call-indirect nil nil)
+  (add-op "return_call" :func nil nil)
+  (add-op "return_call_indirect" :call-indirect nil nil)
   ;; references
   (add-op "ref.null" :heap-type 0 1)
   (add-op "ref.is_null" :none 1 1)

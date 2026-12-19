@@ -174,12 +174,12 @@
       ((:block :loop)
        (values nil (length (type-use-results (instruction-block-type insn)))))
       (:if (values 1 (length (type-use-results (instruction-block-type insn)))))
-      (:call
+      ((:call :return_call)
        (let* ((index (idx-value (first (instruction-args insn))))
               (callee (and *funcs* (integerp index) (< index (length *funcs*))
                            (aref *funcs* index))))
          (if callee (type-use-shape (func-type-use callee)) (values nil nil))))
-      (:call_indirect
+      ((:call_indirect :return_call_indirect)
        (multiple-value-bind (params results) (type-use-shape (second (instruction-args insn)))
          (values (1+ params) results)))
       (t (if info

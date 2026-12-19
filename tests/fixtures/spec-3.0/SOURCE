@@ -13,3 +13,6 @@ features are implemented are here. Every file here must pass.
 
 Slice 1 (#30, multiple memories, 64-bit memories and tables):
   multi-memory/*.wast (41), memory64/*.wast (25)
+
+Slice 2 (#31, tail calls):
+  return_call.wast, return_call_indirect.wast
