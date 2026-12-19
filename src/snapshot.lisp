@@ -1,0 +1,266 @@
+(in-package #:wasm-protocol)
+
+;;; Slice 6 (wasm-backend-lisp#3): save an idle instance as a standard module.
+;;; The protocol builds the module from the public engine interface; the engine
+;;; adds only SEGMENT-DROPPED-P and the :snapshot capability.
+
+;;; Conditions
+
+(define-condition wasm-snapshot-error (wasm-error)
+  ((instance :initarg :instance :initform nil :reader wasm-snapshot-error-instance)
+   (message :initarg :message :initform "cannot save the instance"
+            :reader wasm-snapshot-error-message))
+  (:report (lambda (c s) (write-string (wasm-snapshot-error-message c) s)))
+  (:documentation "SNAPSHOT-INSTANCE could not save INSTANCE; MESSAGE says why."))
+
+(define-condition wasm-call-running (wasm-snapshot-error)
+  ((calls :initarg :calls :initform '() :reader wasm-call-running-calls))
+  (:default-initargs :message "cannot save an instance while a call runs")
+  (:documentation "A call runs (or is stopped) on the instance's engine: CALLS, the
+engine's running calls. Abort or finish them, then save."))
+
+(define-condition wasm-snapshot-value-error (wasm-snapshot-error)
+  ((extern :initarg :extern :initform nil :reader wasm-snapshot-value-error-extern)
+   (index :initarg :index :initform nil :reader wasm-snapshot-value-error-index)
+   (value :initarg :value :initform nil :reader wasm-snapshot-value-error-value))
+  (:default-initargs :message "no constant form for a value")
+  (:documentation "VALUE, held by EXTERN (a global-extern, or a table-extern at
+element INDEX; INDEX NIL for a global), has no constant form: a non-null externref
+or a function outside the instance's function space. Restart USE-NULL writes
+ref.null there and the snapshot goes on."))
+
+(defun use-null (&optional condition)
+  "Invoke the USE-NULL restart for CONDITION: ref.null in place of a value with no
+constant form (a table element is skipped, as null). Signals control-error when no
+such restart is active."
+  (invoke-stop-restart 'use-null condition))
+
+;;; Generics
+
+(defgeneric segment-dropped-p (instance kind index)
+  (:documentation "Engine (:snapshot): true when INSTANCE's segment INDEX of KIND
+(:data or :elem) is dropped: data.drop / elem.drop ran, or an active segment was
+applied at instantiation or by redefine-fields. No default method."))
+
+(defgeneric snapshot-instance (instance)
+  (:documentation "A new wasm-module holding INSTANCE's current state: its module's
+fields (start dropped, mutable globals, memory and table sizes, segment modes
+updated), then active data and element segments for memory and table contents.
+Checks :snapshot (wasm-not-supported), then that no call runs on the engine
+(wasm-call-running). Values with no constant form signal
+wasm-snapshot-value-error (restart use-null). INSTANCE and its module are not
+modified. The default method signals wasm-not-supported.")
+  (:method (instance)
+    (declare (ignore instance))
+    (reserved-not-supported 'snapshot-instance))
+  (:method ((instance wasm-instance))
+    (let ((engine (instance-engine instance)))
+      (require-capability engine :snapshot 'snapshot-instance)
+      (let ((calls (engine-calls engine)))
+        (when calls
+          (error 'wasm-call-running :instance instance :calls calls)))
+      (build-snapshot instance))))
+
+;;; Helpers
+
+(defconstant +snapshot-chunk+ (* 16 65536)
+  "Octets per memory-read while scanning a memory.")
+
+(defconstant +snapshot-zero-run+ 16
+  "This many zero octets or more end a generated data segment.")
+
+(defun copy-node (node &rest initargs)
+  "A fresh node of NODE's class with its slots, INITARGS overriding. NODE is not
+changed."
+  (apply #'make-instance (class-of node)
+         (append initargs
+                 (loop for slot in (node-slots node)
+                       collect (intern (symbol-name slot) :keyword)
+                       collect (slot-value node slot)))))
+
+(defun const-insn (op arg)
+  (make-instance 'instruction :op op :args (list arg)))
+
+(defun imports-of-kind (module kind)
+  (count kind (module-imports module) :key #'import-kind))
+
+(defstruct (func-space (:constructor make-func-space (instance)))
+  instance
+  (map nil)
+  (names nil))
+
+(defun func-space-ensure (space)
+  "Fill SPACE: extern -> first index in the instance's function space, and names."
+  (unless (func-space-map space)
+    (let* ((instance (func-space-instance space))
+           (module (instance-module instance))
+           (names (coerce (append (loop for import in (module-imports module)
+                                        when (eq :func (import-kind import))
+                                          collect (let ((desc (import-desc import)))
+                                                    (and (typep desc 'func) (func-name desc))))
+                                  (mapcar #'func-name (module-funcs module)))
+                          'simple-vector))
+           (map (make-hash-table :test 'eq)))
+      (dotimes (k (length names))
+        (let ((extern (instance-extern instance :func k)))
+          (when (and extern (not (gethash extern map)))
+            (setf (gethash extern map) k))))
+      (setf (func-space-names space) names
+            (func-space-map space) map)))
+  space)
+
+(defun value-constant (value val-type space)
+  "One constant instruction for VALUE of VAL-TYPE, or NIL when it has none."
+  (etypecase val-type
+    (num-type
+     (let* ((kind (num-type-kind val-type))
+            (v (to-wasm-value value val-type)))
+       (ecase kind
+         (:i32 (const-insn :i32.const (wasm-signed v 32)))
+         (:i64 (const-insn :i64.const (wasm-signed v 64)))
+         (:f32 (const-insn :f32.const (wasm-float-bits v)))
+         (:f64 (const-insn :f64.const (wasm-float-bits v))))))
+    (ref-type
+     (let ((heap (ref-type-heap-type val-type)))
+       (cond ((eq value :null) (const-insn :ref.null heap))
+             ((and (eq heap :func) (typep value 'function-extern))
+              (func-space-ensure space)
+              (let ((k (gethash value (func-space-map space))))
+                (and k (const-insn :ref.func
+                                   (make-idx k :name (svref (func-space-names space) k))))))
+             (t nil))))))
+
+(defun resolve-value (instance extern index value val-type space where)
+  "VALUE's constant instruction; else signal wasm-snapshot-value-error. NIL when
+USE-NULL was taken."
+  (or (value-constant value val-type space)
+      (restart-case
+          (error 'wasm-snapshot-value-error
+                 :instance instance :extern extern :index index :value value
+                 :message (format nil "no constant form for a value: ~A" where))
+        (use-null ()
+          :report "Use ref.null for this value."
+          nil))))
+
+(defun next-nonzero (chunk start)
+  "Index of the first non-zero octet of CHUNK at or after START, or NIL."
+  (declare (type (simple-array (unsigned-byte 8) (*)) chunk)
+           (type fixnum start)
+           (optimize speed))
+  (loop for i of-type fixnum from start below (length chunk)
+        unless (zerop (aref chunk i)) return i))
+
+(defun memory-stretches (memory octets)
+  "(start . last) of each stretch of MEMORY's first OCTETS octets that starts and
+ends non-zero and holds no run of +snapshot-zero-run+ zeros, in address order.
+Reads in bounded chunks."
+  (let ((start nil) (last 0) (stretches '()))
+    (loop for base from 0 below octets by +snapshot-chunk+
+          do (let ((chunk (memory-read memory base (min +snapshot-chunk+ (- octets base)))))
+               (unless (typep chunk '(simple-array (unsigned-byte 8) (*)))
+                 (setf chunk (coerce chunk '(simple-array (unsigned-byte 8) (*)))))
+               (loop for p = (next-nonzero chunk 0) then (next-nonzero chunk (1+ p))
+                     while p
+                     do (let ((a (+ base p)))
+                          (cond ((null start) (setf start a))
+                                ((>= (- a last 1) +snapshot-zero-run+)
+                                 (push (cons start last) stretches)
+                                 (setf start a)))
+                          (setf last a)))))
+    (when start (push (cons start last) stretches))
+    (nreverse stretches)))
+
+(defun memory-data-segments (memory index octets)
+  (loop for (start . last) in (memory-stretches memory octets)
+        collect (make-instance 'data-segment
+                               :mode :active
+                               :memory (make-idx index)
+                               :offset (list (const-insn :i32.const (wasm-signed start 32)))
+                               :bytes (coerce (memory-read memory start (1+ (- last start)))
+                                              '(simple-array (unsigned-byte 8) (*))))))
+
+(defun table-element-segments (instance table node index space)
+  "Active element segments for the runs of non-null elements of TABLE."
+  (let ((type (table-ref-type node)) (segments '()) (run-start nil) (items '()))
+    (flet ((close-run ()
+             (when items
+               (push (make-instance 'element-segment
+                                    :mode :active
+                                    :table (make-idx index)
+                                    :offset (list (const-insn :i32.const (wasm-signed run-start 32)))
+                                    :ref-type type
+                                    :items (nreverse items))
+                     segments))
+             (setf run-start nil items '())))
+      (dotimes (e (table-size table))
+        (let* ((value (table-ref table e))
+               (insn (and (not (eq value :null))
+                          (resolve-value instance table e value type space
+                                         (format nil "table ~D element ~D" index e)))))
+          (cond (insn
+                 (unless run-start (setf run-start e))
+                 (push (list insn) items))
+                (t (close-run)))))
+      (close-run))
+    (nreverse segments)))
+
+(defun build-snapshot (instance)
+  "The module of SNAPSHOT-INSTANCE, after its checks."
+  (let* ((module (instance-module instance))
+         (space (make-func-space instance))
+         (global-k (imports-of-kind module :global))
+         (memory-k (imports-of-kind module :memory))
+         (table-k (imports-of-kind module :table))
+         (data-i 0)
+         (elem-i 0)
+         (memories '())
+         (tables '())
+         (fields '()))
+    (dolist (field (module-fields module))
+      (typecase field
+        (start)
+        (global
+         (push (if (global-mutable field)
+                   (let* ((extern (instance-extern instance :global global-k))
+                          (type (global-val-type field))
+                          (insn (or (resolve-value instance extern nil (global-value extern) type space
+                                                   (format nil "global ~D" global-k))
+                                    (const-insn :ref.null (ref-type-heap-type type)))))
+                     (copy-node field :init (list insn)))
+                   field)
+               fields)
+         (incf global-k))
+        (memory
+         (let ((extern (instance-extern instance :memory memory-k)))
+           (push (list memory-k extern (memory-size extern)) memories)
+           (push (copy-node field :limits (copy-node (memory-limits field)
+                                                     :minimum (memory-size extern)))
+                 fields))
+         (incf memory-k))
+        (table
+         (let ((extern (instance-extern instance :table table-k)))
+           (push (list table-k extern field) tables)
+           (push (copy-node field :limits (copy-node (table-limits field)
+                                                     :minimum (table-size extern)))
+                 fields))
+         (incf table-k))
+        (data-segment
+         (push (copy-node field :mode :passive :memory nil :offset nil
+                                :bytes (if (segment-dropped-p instance :data data-i)
+                                           (make-array 0 :element-type '(unsigned-byte 8))
+                                           (data-bytes field)))
+               fields)
+         (incf data-i))
+        (element-segment
+         (push (copy-node field :mode (if (segment-dropped-p instance :elem elem-i)
+                                          :declarative
+                                          :passive)
+                                :table nil :offset nil)
+               fields)
+         (incf elem-i))
+        (t (push field fields))))
+    (let ((elems (loop for (index extern node) in (reverse tables)
+                       append (table-element-segments instance extern node index space)))
+          (datas (loop for (index extern pages) in (reverse memories)
+                       append (memory-data-segments extern index (* pages 65536)))))
+      (copy-node module :fields (append (nreverse fields) datas elems)))))
