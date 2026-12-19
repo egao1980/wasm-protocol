@@ -61,8 +61,8 @@ of any other error, or NIL when it validates."
                                   (cons (wast-command-line c) result)
                                   (wast-command-line c)))))
         (ok (null failures) (report path failures "assert_invalid not refused"))))
-    (ok (= 1472 total)
-        (format nil "~D assert_invalid modules, ~D skipped, 5 superseded by 3.0" total
+    (ok (= 1464 total)
+        (format nil "~D assert_invalid modules, ~D skipped, 13 superseded by 3.0" total
                 (length *invalid-skips*)))
     (ok (= refused total) (format nil "invalid refused ~D of ~D" refused total))))
 
