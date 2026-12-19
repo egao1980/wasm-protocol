@@ -1,12 +1,23 @@
 (in-package #:wasm-protocol)
 
+;;; Slice 5 (#19): every stop of a running call is a WASM-STOP. Defined here,
+;;; before the traps and host errors that are stops.
+
+(defvar *current-call* nil
+  "The innermost wasm-call running on this thread, or NIL.")
+
+(define-condition wasm-stop ()
+  ((call :initarg :call :initform nil :reader wasm-stop-call))
+  (:documentation "Mixin of every condition that stops a running call: traps, host
+errors, breaks. CALL is the wasm-call stopped, or NIL when not known."))
+
 ;;; Slice 4: traps, host, link, value, access and not-supported conditions.
 ;;; Contract stub: to implement.
 
 ;;; Traps. The default text of each class is a private slot whose :initform the
 ;;; subclass overrides; WASM-TRAP-MESSAGE is a function over it.
 
-(define-condition wasm-trap (wasm-error)
+(define-condition wasm-trap (wasm-error wasm-stop)
   ((message :initarg :message :initform nil :reader trap-given-message)
    (default-message :initform "trap" :reader trap-default-message)
    (element-in-message :initform nil :reader trap-element-in-message-p)
@@ -19,7 +30,8 @@
   (:report (lambda (c s) (funcall 'report-trap c s)))
   (:documentation "A trap of running wasm code, signalled at the trap site before
 anything unwinds. INSTANCE, FIELD (a func, data-segment or element-segment), INDEX
-(an idx), INSTRUCTION and PATH say where; each is NIL when not known."))
+(an idx), INSTRUCTION and PATH say where; each is NIL when not known. CALL (of
+wasm-stop) is the call stopped."))
 
 (defmacro define-trap (name parent message &key element)
   `(define-condition ,name (,parent)
@@ -49,6 +61,8 @@ anything unwinds. INSTANCE, FIELD (a func, data-segment or element-segment), IND
 (define-trap wasm-call-stack-exhausted wasm-exhaustion "call stack exhausted")
 (define-trap wasm-fuel-exhausted wasm-exhaustion "fuel exhausted")
 
+(define-trap wasm-interrupted wasm-trap "interrupted")
+
 (defun wasm-trap-message (trap)
   "The :message given, else TRAP's class text; for the element traps followed by
 the element index when known."
@@ -56,17 +70,22 @@ the element index when known."
       (format nil "~A~@[ ~D~]" (trap-default-message trap)
               (and (trap-element-in-message-p trap) (wasm-trap-element trap)))))
 
+(defun write-where (stream field index instruction path)
+  "Write where FIELD (at INDEX), INSTRUCTION and PATH are: the trap report's
+location and frame-description's text."
+  (write-string (validation-where field index path) stream)
+  (when (typep instruction 'instruction)
+    (format stream ", ~A" (op-name (instruction-op instruction))))
+  (when path
+    (format stream " (~{~(~A~)~^ ~})" path)))
+
 (defun report-trap (trap stream)
   (write-string (wasm-trap-message trap) stream)
-  (let ((field (wasm-trap-field trap))
-        (insn (wasm-trap-instruction trap))
-        (path (wasm-trap-path trap)))
+  (let ((field (wasm-trap-field trap)))
     (when field
-      (format stream ": ~A" (validation-where field (wasm-trap-index trap) path))
-      (when (typep insn 'instruction)
-        (format stream ", ~A" (op-name (instruction-op insn))))
-      (when path
-        (format stream " (~{~(~A~)~^ ~})" path)))))
+      (write-string ": " stream)
+      (write-where stream field (wasm-trap-index trap) (wasm-trap-instruction trap)
+                   (wasm-trap-path trap)))))
 
 (defun condition-text (condition)
   "CONDITION's report, or its type when the report itself fails."
@@ -75,7 +94,7 @@ the element index when known."
 
 ;;; Other errors of running code
 
-(define-condition wasm-host-error (wasm-error)
+(define-condition wasm-host-error (wasm-error wasm-stop)
   ((cause :initarg :cause :initform nil :reader wasm-host-error-cause)
    (function :initarg :function :initform nil :reader wasm-host-error-function)
    (arguments :initarg :arguments :initform nil :reader wasm-host-error-arguments))
@@ -85,8 +104,10 @@ the element index when known."
                        (and (typep f 'host-function) (host-function-name f))
                        (condition-text (wasm-host-error-cause c))))))
   (:documentation "A host function's Lisp error, signalled from a handler of the
-original (CAUSE). FUNCTION is the host-function, ARGUMENTS its wasm values. The
-USE-VALUE restart (a list of results) returns those from the host function."))
+original (CAUSE). FUNCTION is the host-function, ARGUMENTS its wasm values, CALL
+(of wasm-stop) the *CURRENT-CALL* of the host function. Restarts: USE-VALUE (a
+list of results) returns those from the host function; RETRY-INSTRUCTION calls
+it again."))
 
 (define-condition wasm-link-error (wasm-error)
   ((message :initarg :message :initform "unknown import" :reader wasm-link-error-message)

@@ -2,7 +2,7 @@
 
 WebAssembly modules as Common Lisp data, for [cl-stack](https://github.com/egao1980/cl-stack): a module model, the text format (WAT) with comments kept, the binary format, a validator, and the generic functions an engine implements. Nick: `stack-wasm`.
 
-**Status: alpha, 0.4.0.** Slices 1 to 4 of [cl-stack#946](https://github.com/egao1980/cl-stack/issues/946) work: the module model, the WAT reader and printer (WebAssembly 2.0 core, no SIMD) with comments kept, the binary reader and writer, the validator, and the engine protocol with a `.wast` conformance runner. The first engine is [wasm-backend-lisp](https://github.com/egao1980/wasm-backend-lisp). Brief: [docs/capabilities/wasm.md](https://github.com/egao1980/cl-stack/blob/main/docs/capabilities/wasm.md). Claude does most of the typing here, I steer.
+**Status: alpha, 0.5.0.** Slices 1 to 5 of [cl-stack#946](https://github.com/egao1980/cl-stack/issues/946) work: the module model, the WAT reader and printer (WebAssembly 2.0 core, no SIMD) with comments kept, the binary reader and writer, the validator, the engine protocol with a `.wast` conformance runner, and the debugger operations (running calls, frames, stops and restarts, stepping, interrupt, redefinition). The first engine is [wasm-backend-lisp](https://github.com/egao1980/wasm-backend-lisp). Brief: [docs/capabilities/wasm.md](https://github.com/egao1980/cl-stack/blob/main/docs/capabilities/wasm.md). Claude does most of the typing here, I steer.
 
 ```lisp
 (let ((m (stack-wasm:read-wat ";;@think 1
@@ -25,6 +25,14 @@ WebAssembly modules as Common Lisp data, for [cl-stack](https://github.com/egao1
   ```
 - Checked against all 90 `test/core/*.wast` files of the spec suite at `wg-2.0` (round trip, folded and flat; 581 malformed cases). Binary: 2656 modules compared with the `wat` crate (`wasm-tools parse`), 719 malformed binaries rejected. Validation: 1477 of 1477 `assert_invalid` modules refused with the spec's message, 1243 of 1243 valid modules pass (text and binary).
 - Engine protocol (slice 4): `instantiate` a module with imports (host functions from `make-host-function`), `invoke` an export with Lisp values (results as a list; integers in, signed integers out; floats as `wasm-float` bit patterns, so NaN payloads survive on every Lisp), read and write memories, globals and tables. Traps are conditions under `wasm-trap`, one class per kind, signalled before the stack unwinds; link errors (`wasm-link-error`, restart `use-value`), host errors (`wasm-host-error`, cause kept), stack depth and fuel bounds. Engines report capabilities (`:fuel`, `:live-frames`, `:step`, `:redefine`, `:snapshot`, …); a missing one signals `wasm-not-supported`.
+- Debugger protocol (slice 5; engines implement the operations, the protocol does the checks):
+  - Calls: `wasm-call` (`call-engine`, `call-fuel`, `call-max-depth`, `call-depth`), `*current-call*`, `engine-calls`, `call-frames` (`:live-frames`).
+  - Frames: `wasm-frame` (`frame-instance`, `frame-function`, `frame-func`, `frame-instruction`, `frame-path`, `frame-locals`, `frame-operands`, `frame-live-p`, …); `frame-local` by index or name (setf converts), `frame-local-names` / `-types`, `frame-description` (as a trap says where), `eval-in-frame` (WAT or nodes, typed with the frame's locals).
+  - Stops: `wasm-stop` mixin (`wasm-stop-call`) on traps, host errors and breaks; `wasm-interrupted`; `wasm-break` (not an error): `wasm-stepped`, `wasm-breakpoint-reached`.
+  - Restarts: `retry-instruction` (host functions too), `restart-frame`, `return-from-frame` (values converted), `step-into` / `-over` / `-out`; `control-error` without one.
+  - Stepping, breakpoints, interrupt: `invoke :step t`, `step-call`, `wasm-breakpoint`, `add-breakpoint` / `remove-breakpoint` / `engine-breakpoints` (`:step`); `interrupt-call` (`:interrupt`).
+  - Redefinition: `redefine-fields` on a live instance (`:redefine`): refuses imports, starts and type changes, validates, hands the engine a fresh merged module.
+  - Type space (#18): `module-type-space`, the type section `write-wasm` writes; `read-wat-input :func` resolves local ids, `type-instructions :locals`.
 - `wasm-protocol/conformance`: `run-wast` runs a spec `.wast` script against any engine and reports passed / total per kind of assertion with every failure; the `spectest` host module is built in; `spec-fixture-files` lists the frozen `wg-2.0` suite shipped with the package. `assert_malformed` / `assert_invalid` need no engine: 1300 of 1300 and 1477 of 1477 pass.
 
 Why: a WebAssembly session behind [repl-protocol](https://github.com/egao1980/repl-protocol), with an interpreter written in Lisp, so a trap stops with the stack live and a session saves as a plain `.wasm` file other runtimes load.
