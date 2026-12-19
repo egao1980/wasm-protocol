@@ -258,6 +258,7 @@
    #:wasm-exception
    #:wasm-exception-object
    #:wasm-exception-tag
-   #:wasm-exception-values))
+   #:wasm-exception-values
+   #:tag-extern-name))
 
 (in-package #:wasm-protocol)
