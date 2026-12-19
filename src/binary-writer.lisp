@@ -109,7 +109,7 @@ the type-use -> index table."
              (visit-body (instrs)
                (dolist (insn instrs)
                  (case (instruction-op insn)
-                   ((:block :loop :if)
+                   ((:block :loop :if :try_table)
                     (let ((bt (instruction-block-type insn)))
                       (unless (short-block-type-p bt) (visit-use bt)))
                     (visit-body (instruction-body insn))
@@ -117,10 +117,12 @@ the type-use -> index table."
                    ((:call_indirect :return_call_indirect) (visit-use (second (instruction-args insn))))))))
       (dolist (field fields)
         (typecase field
-          (wasm-import (when (eq (import-kind field) :func)
-                         (visit-use (func-type-use (import-desc field)))))
+          (wasm-import (case (import-kind field)
+                         (:func (visit-use (func-type-use (import-desc field))))
+                         (:tag (visit-use (tag-type-use (import-desc field))))))
           (func (visit-use (func-type-use field))
-                (visit-body (func-body field))))))
+                (visit-body (func-body field)))
+          (tag (visit-use (tag-type-use field))))))
     (values (coerce types 'list) table)))
 
 (defun type-index-of (use node)
@@ -193,7 +195,16 @@ the type-use -> index table."
             (out-byte sink #x05)
             (out-instrs sink (instruction-else insn)))
           (out-byte sink #x0B))
-         ((:label :func :local :global :elem :data :table :type)
+         (:try-table
+          (out-block-type sink (instruction-block-type insn) insn)
+          (out-vec sink (first args)
+                   (lambda (clause)
+                     (out-byte sink (ecase (first clause)
+                                      (:catch 0) (:catch_ref 1) (:catch_all 2) (:catch_all_ref 3)))
+                     (dolist (idx (rest clause)) (out-idx sink idx))))
+          (out-instrs sink (instruction-body insn))
+          (out-byte sink #x0B))
+         ((:label :func :local :global :elem :data :table :type :tag)
           (out-idx sink (first args)))
          (:br-table
           (let ((labels (butlast args)))
@@ -247,7 +258,9 @@ the type-use -> index table."
        (out-limits sink (table-limits desc)))
       (:memory (out-byte sink 2) (out-limits sink (memory-limits desc)))
       (:global (out-byte sink 3) (out-vt sink (global-val-type desc) import)
-       (out-byte sink (if (global-mutable desc) 1 0))))))
+       (out-byte sink (if (global-mutable desc) 1 0)))
+      (:tag (out-byte sink 4) (out-byte sink 0)
+            (out-u sink (type-index-of (tag-type-use desc) import))))))
 
 (defun ref-func-items-p (elem)
   (and (equal (and (elem-ref-type elem) (val-type-designator (elem-ref-type elem))) :funcref)
@@ -325,7 +338,7 @@ the type-use -> index table."
   (let ((out '()))
     (labels ((walk (list)
                (dolist (insn list)
-                 (when (member (instruction-op insn) '(:block :loop :if))
+                 (when (member (instruction-op insn) '(:block :loop :if :try_table))
                    (push insn out))
                  (walk (instruction-body insn))
                  (walk (instruction-else insn)))))
@@ -400,6 +413,7 @@ the type-use -> index table."
                      #'elem-name))
       (sub 9 (direct (remove-if-not (lambda (f) (typep f 'data-segment)) fields)
                      #'data-name))
+      (sub 11 (direct (kind-space fields :tag 'tag) #'tag-name))
       (sub 12 (indirect (indirect-map types (lambda (td)
                                               (name-map (func-type-params (type-def-type td))
                                                         #'car))))))
@@ -453,7 +467,7 @@ the custom-section fields in written order."
              (section-of (field)
                (typecase field
                  (type-def :type) (wasm-import :import) (func :func) (table :table)
-                 (memory :memory) (global :global) (wasm-export :export) (start :start)
+                 (memory :memory) (global :global) (tag :tag) (wasm-export :export) (start :start)
                  (element-segment :elem) (data-segment :data) (custom-section :custom))))
       (note (list 0) (target 0) module)
       (let ((counters (make-hash-table :test 'eq)))
@@ -528,6 +542,7 @@ the custom-section fields in written order."
                (tables (of 'table))
                (memories (of 'memory))
                (globals (of 'global))
+               (tags (of 'tag))
                (exports (of 'wasm-export))
                (starts (of 'start))
                (elems (of 'element-segment))
@@ -574,6 +589,12 @@ the custom-section fields in written order."
                         (when memories
                           (out-section sink 5 (lambda (s)
                                                 (out-vec s memories (lambda (mem) (out-limits s (memory-limits mem))))))))
+                       (:tag
+                        (when tags
+                          (out-section sink 13 (lambda (s)
+                                                 (out-vec s tags (lambda (tg)
+                                                                   (out-byte s 0)
+                                                                   (out-u s (type-index-of (tag-type-use tg) tg))))))))
                        (:global
                         (when globals
                           (out-section sink 6 (lambda (s)

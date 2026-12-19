@@ -134,6 +134,8 @@ flag (the shared bit 0x02 among them) is malformed.")
 
 (defparameter *opcodes*
   '(("unreachable" #x00) ("nop" #x01) ("block" #x02) ("loop" #x03) ("if" #x04)
+    ("throw" #x08)
+    ("throw_ref" #x0A)
     ("br" #x0C) ("br_if" #x0D) ("br_table" #x0E) ("return" #x0F)
     ("call" #x10) ("call_indirect" #x11)
     ("return_call" #x12)
@@ -141,6 +143,7 @@ flag (the shared bit 0x02 among them) is malformed.")
     ("call_ref" #x14)
     ("return_call_ref" #x15)
     ("drop" #x1A) ("select" #x1B)
+    ("try_table" #x1F)
     ("local.get" #x20) ("local.set" #x21) ("local.tee" #x22)
     ("global.get" #x23) ("global.set" #x24) ("table.get" #x25) ("table.set" #x26)
     ("i32.load" #x28) ("i64.load" #x29) ("f32.load" #x2A) ("f64.load" #x2B)
@@ -232,25 +235,26 @@ flag (the shared bit 0x02 among them) is malformed.")
 
 (defparameter *section-ids*
   #(:custom :type :import :func :table :memory :global :export :start :elem :code :data
-    :datacount)
+    :datacount :tag)
   "Section keyword by section id.")
 
 (defparameter *section-slots*
-  '(:type :import :func :table :memory :global :export :start :elem :datacount :code :data)
+  '(:type :import :func :table :memory :tag :global :export :start :elem :datacount :code
+    :data)
   "Standard sections in the order they must appear.")
 
 (defparameter *val-type-bytes*
   '((#x7F . :i32) (#x7E . :i64) (#x7D . :f32) (#x7C . :f64)
-    (#x70 . :funcref) (#x6F . :externref))
+    (#x70 . :funcref) (#x6F . :externref) (#x69 . :exnref))
   "Value type byte -> make-val-type designator.")
 
-(defparameter *heap-type-bytes* '((#x70 . :func) (#x6F . :extern)))
+(defparameter *heap-type-bytes* '((#x70 . :func) (#x6F . :extern) (#x69 . :exn)))
 
-(defparameter *kind-bytes* '((0 . :func) (1 . :table) (2 . :memory) (3 . :global)))
+(defparameter *kind-bytes* '((0 . :func) (1 . :table) (2 . :memory) (3 . :global) (4 . :tag)))
 
 (defparameter *comment-section-bytes*
   '((:custom . 0) (:type . 1) (:import . 2) (:func . 3) (:table . 4) (:memory . 5)
-    (:global . 6) (:export . 7) (:start . 8) (:elem . 9) (:data . #x0B))
+    (:global . 6) (:export . 7) (:start . 8) (:elem . 9) (:data . #x0B) (:tag . #x0D))
   "Section bytes of the cl-stack.comments layout.")
 
 (defun val-type-designator (type)
@@ -260,4 +264,5 @@ flag (the shared bit 0x02 among them) is malformed.")
     (ref-type (and (ref-type-nullable type)
                    (case (ref-type-heap-type type)
                      (:func :funcref)
-                     (:extern :externref))))))
+                     (:extern :externref)
+                     (:exn :exnref))))))

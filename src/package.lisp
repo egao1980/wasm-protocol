@@ -243,6 +243,21 @@
    #:split-wat-input
    #:table-init
    #:wasm-null-reference
-   #:wasm-null-function-reference))
+   #:wasm-null-function-reference
+   #:tag
+   #:tag-name
+   #:tag-type-use
+   #:module-tags
+   #:tag-extern
+   #:make-host-tag
+   #:exception-object
+   #:make-exception-object
+   #:exception-object-tag
+   #:exception-object-values
+   #:throw-exception
+   #:wasm-exception
+   #:wasm-exception-object
+   #:wasm-exception-tag
+   #:wasm-exception-values))
 
 (in-package #:wasm-protocol)

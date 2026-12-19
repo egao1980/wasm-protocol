@@ -32,7 +32,7 @@ Engine for its functions; the protocol for host functions."))
 
 (defgeneric instance-extern (instance kind index)
   (:documentation "Engine: the extern at INDEX of index space KIND (:func :table
-:memory :global), imports first; NIL when out of range."))
+:memory :global :tag), imports first; NIL when out of range."))
 
 (defgeneric extern-type (extern)
   (:documentation "Engine: EXTERN's type as a fresh model node: a func-type, table,
@@ -76,12 +76,13 @@ methods must not specialise VALUE."))
 ;;; Protocol defaults
 
 (defgeneric extern-kind (extern)
-  (:documentation "The kind of EXTERN: :func :table :memory :global (open to new
+  (:documentation "The kind of EXTERN: :func :table :memory :global :tag (open to new
 kinds).")
   (:method ((extern function-extern)) :func)
   (:method ((extern global-extern)) :global)
   (:method ((extern memory-extern)) :memory)
-  (:method ((extern table-extern)) :table))
+  (:method ((extern table-extern)) :table)
+  (:method ((extern tag-extern)) :tag))
 
 (defgeneric instance-export (instance name)
   (:documentation "The extern INSTANCE exports as NAME, or NIL.")
@@ -137,7 +138,10 @@ WANTED has a max, PROVIDED has one and it is not larger."
 
 (defun import-func-signature (import module)
   (let* ((use (import-desc import))
-         (use (if (typep use 'func) (func-type-use use) use))
+         (use (typecase use
+                (func (func-type-use use))
+                (tag (tag-type-use use))
+                (t use)))
          (params (type-use-params use))
          (results (type-use-results use)))
     (if (or params results (null (type-use-index use)))
@@ -167,6 +171,10 @@ same type."
                  (limits-match-p (table-limits have) (table-limits desc))))
            (:memory
             (limits-match-p (memory-limits have) (memory-limits desc)))
+           (:tag
+            (func-types-equivalent-across-p
+             (import-func-signature import module) module
+             (cons (mapcar #'cdr (func-type-params have)) (func-type-results have)) context))
            (:global
             (and (eq (not (global-mutable desc)) (not (global-mutable have)))
                  (if (global-mutable desc)

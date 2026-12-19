@@ -7,7 +7,7 @@
 
 (defclass wasm-extern () ()
   (:documentation "Abstract: something an instance exports or imports. Engines subclass
-the four kinds below."))
+the kinds below."))
 
 (defclass function-extern (wasm-extern) ()
   (:documentation "A function: an instance's or a host function."))
@@ -20,6 +20,24 @@ the four kinds below."))
 
 (defclass table-extern (wasm-extern) ()
   (:documentation "A table of references."))
+
+(defclass tag-extern (wasm-extern)
+  ((type :initarg :type :reader tag-extern-func-type)
+   (name :initarg :name :initform nil :reader tag-extern-name))
+  (:documentation "A tag (3.0 exceptions): an identity, compared with EQ, and TYPE, a
+func-type with no results. NAME (\"e\" for $e, or NIL) is for reports. Hosts and
+engines make one with MAKE-HOST-TAG; engines may subclass it."))
+
+(defclass exception-object ()
+  ((tag :initarg :tag :reader exception-object-tag)
+   (payload :initarg :values :reader exception-object-values))
+  (:documentation "An exception (an exnref value): TAG, a tag-extern, and VALUES, the
+payload as wasm values for the tag's params (as INVOKE gives them). Compared with
+EQ. Made with MAKE-EXCEPTION-OBJECT."))
+
+(defmethod print-object ((object tag-extern) stream)
+  (print-unreadable-object (object stream :type t :identity (null (tag-extern-name object)))
+    (format stream "~@[$~A~]" (tag-extern-name object))))
 
 ;;; Floats as bit patterns
 
@@ -126,8 +144,8 @@ or :nan. No NaN ever passes through a host float."
 
 (defun to-wasm-value (value type)
   "VALUE as a wasm value of TYPE (a val-type or :i32 :i64 :f32 :f64 :funcref
-:externref). Signals wasm-value-error when VALUE does not fit; an unknown
-designator is an error."
+:externref :exnref). An exnref is :null or an exception-object. Signals
+wasm-value-error when VALUE does not fit; an unknown designator is an error."
   (let ((vt (if (typep type 'val-type) type (designator-type type))))
     (flet ((type-mismatch ()
              (error 'wasm-value-error :message "type mismatch" :value value :type vt)))
@@ -150,6 +168,8 @@ designator is an error."
         (ref-type
          (cond ((eq value :null)
                 (if (ref-type-nullable vt) value (type-mismatch)))
+               ((eq (ref-type-heap-type vt) :exn)
+                (if (typep value 'exception-object) value (type-mismatch)))
                ((eq (ref-type-heap-type vt) :extern) value)
                ;; :func or a type index: a function.
                ((typep value 'function-extern) value)

@@ -143,7 +143,7 @@ params and results)."
 
 (defvar *designator-types*
   (let ((table (make-hash-table :test 'eq)))
-    (dolist (designator '(:i32 :i64 :f32 :f64 :funcref :externref) table)
+    (dolist (designator '(:i32 :i64 :f32 :f64 :funcref :externref :exnref) table)
       (setf (gethash designator table) (make-val-type designator))))
   "One shared, never modified val-type per designator, made at load time.")
 
@@ -152,10 +152,10 @@ params and results)."
       (error "No value type designator ~S" designator)))
 
 (defun heap-ref-type (heap-type)
-  "The nullable reference type of HEAP-TYPE (:func, :extern or a type index)."
+  "The nullable reference type of HEAP-TYPE (:func, :extern, :exn or a type index)."
   (if (typep heap-type 'idx)
       (make-instance 'ref-type :nullable t :heap-type heap-type)
-      (designator-type (ecase heap-type (:func :funcref) (:extern :externref)))))
+      (designator-type (ecase heap-type (:func :funcref) (:extern :externref) (:exn :exnref)))))
 
 (defvar *bottom-ref* (make-instance 'ref-type :nullable nil :heap-type :bot)
   "The validator's (ref bot): a non-null reference of unknown heap type, below
@@ -175,12 +175,12 @@ every reference type (an operand of unreachable code). Never modified.")
 
 (defparameter *space-classes*
   '((:type . type-def) (:func . func) (:table . table) (:memory . memory)
-    (:global . global) (:elem . element-segment) (:data . data-segment))
-  "Index space keyword -> the class of its defining fields. 3.0 adds :tag.")
+    (:global . global) (:tag . tag) (:elem . element-segment) (:data . data-segment))
+  "Index space keyword -> the class of its defining fields.")
 
 (defparameter *space-words*
   '((:type . "type") (:func . "function") (:table . "table") (:memory . "memory")
-    (:global . "global") (:elem . "elem segment") (:data . "data segment")
+    (:global . "global") (:tag . "tag") (:elem . "elem segment") (:data . "data segment")
     (:local . "local") (:label . "label")))
 
 (defstruct (frame (:constructor make-frame (kind start end height prefix)))
@@ -710,6 +710,47 @@ with the same closed key (the implicit type of an inline type use)."
                (multiple-value-bind (ref sig) (ref-type-to ctx (first (instruction-args insn)) insn)
                  (pop-operands ctx (list ref) insn)
                  (check-tail-call ctx insn sig))))
+
+;;; Exceptions (3.0 slice 4)
+
+(defvar *exn-ref* (make-instance 'ref-type :nullable nil :heap-type :exn)
+  "(ref exn): what catch_ref and catch_all_ref deliver. Never modified.")
+
+(defun tag-params (ctx idx insn)
+  "The param types of the tag IDX names, or an \"unknown tag\" error."
+  (car (type-use-sig ctx (tag-type-use (ctx-ref ctx :tag idx insn)) insn)))
+
+(set-checker :throw
+             (lambda (ctx insn)
+               (pop-operands ctx (tag-params ctx (first (instruction-args insn)) insn) insn)
+               (set-unreachable ctx)))
+
+(set-checker :throw_ref
+             (lambda (ctx insn)
+               (pop-operands ctx (list (designator-type :exnref)) insn)
+               (set-unreachable ctx)))
+
+(defun check-catch (ctx clause insn)
+  "Catch CLAUSE of try_table INSN: the values it delivers match its label's
+types. Checked in the label context outside the try_table."
+  (let* ((kind (first clause))
+         (provided (append (and (member kind '(:catch :catch_ref))
+                                (tag-params ctx (second clause) insn))
+                           (and (member kind '(:catch_ref :catch_all_ref))
+                                (list *exn-ref*))))
+         (expected (label-types ctx (car (last clause)) insn)))
+    (unless (val-types-match-p provided expected (ctx-types ctx))
+      (invalid ctx "type mismatch" insn :expected expected :actual provided))))
+
+(set-checker :try_table
+             (lambda (ctx insn)
+               (let ((sig (type-use-sig ctx (instruction-block-type insn) insn))
+                     (prefix (here ctx)))
+                 (dolist (clause (first (instruction-args insn)))
+                   (check-catch ctx clause insn))
+                 (pop-operands ctx (car sig) insn)
+                 (check-block ctx :block sig (instruction-body insn) prefix)
+                 (push-types ctx (cdr sig)))))
 
 (set-checker :drop (lambda (ctx insn) (pop-operands ctx '(:any) insn)))
 

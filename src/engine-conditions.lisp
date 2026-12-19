@@ -95,6 +95,48 @@ location and frame-description's text."
   (or (ignore-errors (princ-to-string condition))
       (format nil "~(~A~)" (type-of condition))))
 
+;;; Uncaught exceptions (3.0 slice 4): an error of running code, not a trap.
+
+(define-condition wasm-exception (wasm-error wasm-stop)
+  ((object :initarg :object :reader wasm-exception-object)
+   (instance :initarg :instance :initform nil :reader wasm-exception-instance)
+   (field :initarg :field :initform nil :reader wasm-exception-field)
+   (index :initarg :index :initform nil :reader wasm-exception-index)
+   (instruction :initarg :instruction :initform nil :reader wasm-exception-instruction)
+   (path :initarg :path :initform nil :reader wasm-exception-path))
+  (:report (lambda (c s) (funcall 'report-exception c s)))
+  (:documentation "An exception no wasm handler catches, signalled with ERROR at the
+throw site before anything unwinds (as a trap, but never a wasm-trap). OBJECT is
+the exception-object; INSTANCE, FIELD, INDEX, INSTRUCTION and PATH say where, as
+for traps (each NIL when not known). CALL (of wasm-stop) is the call stopped."))
+
+(defun wasm-exception-tag (exception)
+  "The tag-extern of EXCEPTION's object."
+  (exception-object-tag (wasm-exception-object exception)))
+
+(defun wasm-exception-values (exception)
+  "The payload of EXCEPTION's object: wasm values for the tag's params."
+  (exception-object-values (wasm-exception-object exception)))
+
+(defun exception-value-text (value)
+  (if (wasm-float-p value)
+      (let ((n (wasm-float-number value)))
+        (format nil "~(~A~) ~A" (wasm-float-kind value) (if (keywordp n) (string-downcase n) n)))
+      (princ-to-string value)))
+
+(defun report-exception (exception stream)
+  (let* ((object (wasm-exception-object exception))
+         (tag (exception-object-tag object))
+         (name (and (typep tag 'tag-extern) (tag-extern-name tag))))
+    (format stream "uncaught exception ~:[~A~;$~A~]~{ ~A~}"
+            name (or name tag)
+            (mapcar #'exception-value-text (exception-object-values object))))
+  (let ((field (wasm-exception-field exception)))
+    (when field
+      (write-string ": " stream)
+      (write-where stream field (wasm-exception-index exception)
+                   (wasm-exception-instruction exception) (wasm-exception-path exception)))))
+
 ;;; Other errors of running code
 
 (define-condition wasm-host-error (wasm-error wasm-stop)
