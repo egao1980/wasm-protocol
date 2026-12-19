@@ -265,7 +265,7 @@
           in '(("(module (func) (export `a` (func 0)) (export `a` (func 0)))" "duplicate export name")
                ("(module (func (param i32)) (start 0))" "start function")
                ("(module (global i32 (i32.const 0)) (func (global.set 0 (i32.const 1))))"
-                "global is immutable")
+                "immutable global")
                ("(module (func $f) (func (drop (ref.func $f))))" "undeclared function reference")
                ("(module (memory 1) (func (drop (i32.load align=8 (i32.const 0)))))"
                 "alignment must not be larger than natural")

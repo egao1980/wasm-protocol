@@ -24,10 +24,12 @@ Alpha. Most of the code is written by AI agents (Claude) under my direction, and
 
 What is covered, in text, binary and validation:
 
-- WebAssembly 2.0 core, all of it. It is checked against the 90 files of the official spec test suite (`wg-2.0`): every module reads, prints and reads back, every malformed and invalid case is refused with the spec's message.
-- These WebAssembly 3.0 features: multiple memories, 64-bit memories and tables, tail calls, typed function references, exceptions, SIMD and relaxed SIMD, garbage collection (structs, arrays, `i31`, recursive types, casts). Checked against the spec's `wg-3.0` test files for them.
+- WebAssembly 3.0 core, all of it. It is checked against all 258 files of the official spec test suite (`wg-3.0`): every module reads, prints and reads back, every malformed and invalid case is refused with the spec's message. That includes extended constant expressions (`(global i32 (i32.add (global.get $base) (i32.const 8)))`), annotations (`(@a ...)`, read and dropped) and quoted identifiers (`$"a b"`).
+- The 90 files of the 2.0 suite (`wg-2.0`) still pass, minus 41 commands whose meaning 3.0 changed; the runner lists each one with its reason.
 
-Not yet: extended constant expressions (a constant that reads other globals) and the rest of 3.0 outside that list ([#44](https://github.com/egao1980/wasm-protocol/issues/44)). The interpreter runs all of it, garbage collection included, since [wasm-backend-lisp](https://github.com/egao1980/wasm-backend-lisp) 0.9.0.
+The interpreter, [wasm-backend-lisp](https://github.com/egao1980/wasm-backend-lisp), runs both suites.
+
+Not yet: nothing in the 3.0 core spec. Proposals after 3.0 (threads, stack switching, wide arithmetic, custom page sizes) are not started.
 
 ## Install
 
@@ -191,7 +193,7 @@ When two modules define the same type, linking and casts treat them as one. `mod
 ;; => "i32.wast: module 1/1, assert_return 364/364, assert_trap 10/10, assert_invalid 83/83, assert_malformed 2/2"
 ```
 
-`(spec-fixture-files)` lists the 90 `wg-2.0` files, `(spec-fixture-files :suite :wg-3.0)` the 175 `wg-3.0` files for the 3.0 features above. `run-wast-files` runs a list of them.
+`(spec-fixture-files)` lists the 90 `wg-2.0` files, `(spec-fixture-files :suite :wg-3.0)` the 258 `wg-3.0` files (the whole 3.0 core suite). `run-wast-files` runs a list of them.
 
 ## Reference
 

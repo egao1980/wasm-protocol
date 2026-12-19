@@ -65,7 +65,9 @@ def parse(src):
                         line += 1
                     i += 1
         elif c == "(":
-            node = Node("list", i, line)
+            # (@id ...) is an annotation (annotations.wast); (@custom ...) is a field
+            annot = src.startswith("(@", i) and not src.startswith("(@custom", i)
+            node = Node("annot" if annot else "list", i, line)
             add(node)
             stack.append(node)
             i += 1
@@ -88,6 +90,7 @@ def parse(src):
             add(node)
         else:
             node = Node("atom", i, line)
+            i += 1  # a lone ";" (annotations.wast) is a one-character atom
             while i < n and src[i] not in ' \t\r\n()";':
                 i += 1
             node.end = i
@@ -119,9 +122,14 @@ def string_bytes(literal):
     return bytes(out)
 
 
+def kids(node):
+    """NODE's children without annotations."""
+    return [c for c in node.children if c.kind != "annot"]
+
+
 def head(node):
-    return node.children[0].text if node.kind == "list" and node.children \
-        and node.children[0].kind == "atom" else None
+    children = kids(node) if node.kind == "list" else []
+    return children[0].text if children and children[0].kind == "atom" else None
 
 
 def module_text(src, command):
@@ -129,12 +137,12 @@ def module_text(src, command):
     name = head(command)
     if name == "module":
         module = command
-    elif name in COMMANDS and len(command.children) > 1 \
-            and head(command.children[1]) == "module":
-        module = command.children[1]
+    elif name in COMMANDS and len(kids(command)) > 1 \
+            and head(kids(command)[1]) == "module":
+        module = kids(command)[1]
     else:
         return None
-    rest = module.children[1:]
+    rest = kids(module)[1:]
     definition = rest and rest[0].kind == "atom" and rest[0].text == "definition"
     if definition:  # 3.0 script syntax: (module definition $id? ...) is not instantiated
         rest = rest[1:]

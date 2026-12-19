@@ -84,9 +84,9 @@
   (ok (same-p "(module (func $f) (table funcref (elem $f $f)))"
               "(module (func $f) (table 2 2 funcref) (elem (table 0) (i32.const 0) func $f $f))"))
   (ok (same-p "(module (func $f) (table 1 funcref) (elem (i32.const 0) $f))"
-              "(module (func $f) (table 1 funcref) (elem (table 0) (offset (i32.const 0)) funcref (item ref.func $f)))"))
+              "(module (func $f) (table 1 funcref) (elem (table 0) (offset (i32.const 0)) (ref func) (item ref.func $f)))"))
   (ok (same-p "(module (func $f) (table 1 funcref) (elem (i32.const 0) func $f))"
-              "(module (func $f) (table 1 funcref) (elem (i32.const 0) funcref (ref.func $f)))"))
+              "(module (func $f) (table 1 funcref) (elem (i32.const 0) (ref func) (ref.func $f)))"))
   (let ((mod (m "(module (memory (data `ab`)))")))
     (ok (= 2 (length (module-fields mod))))
     (ok (= 1 (limits-min (memory-limits (first (module-memories mod))))))

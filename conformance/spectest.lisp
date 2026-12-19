@@ -70,7 +70,7 @@ subdirectories.")
 
 (defun spec-fixture-directory (&key (suite :wg-2.0))
   "The directory of the frozen spec SUITE shipped with wasm-protocol: :wg-2.0
-(WebAssembly 2.0) or :wg-3.0 (the 3.0 files of the slices shipped so far)."
+(WebAssembly 2.0) or :wg-3.0 (WebAssembly 3.0, the whole core suite)."
   (let ((dir (asdf:system-relative-pathname "wasm-protocol"
                                             (second (suite-row suite)))))
     (or (probe-file dir) dir)))
@@ -95,7 +95,10 @@ subdirectories.")
      (967 . "memarg bit 6 means a memory index follows in WebAssembly 3.0"))
     ("memory.wast"
      (10 . "multiple memories are valid in WebAssembly 3.0")
-     (11 . "multiple memories are valid in WebAssembly 3.0"))
+     (11 . "multiple memories are valid in WebAssembly 3.0")
+     (79 . "text limits are u64 in WebAssembly 3.0 (invalid: memory size)")
+     (83 . "text limits are u64 in WebAssembly 3.0 (invalid: memory size)")
+     (87 . "text limits are u64 in WebAssembly 3.0 (invalid: memory size)"))
     ("imports.wast"
      (487 . "multiple memories are valid in WebAssembly 3.0")
      (491 . "multiple memories are valid in WebAssembly 3.0")
@@ -113,15 +116,31 @@ subdirectories.")
      (297 . "the zero byte expected is a memory index in WebAssembly 3.0"))
     ("binary-leb128.wast"
      (217 . "limits are u64 for 64-bit memories in WebAssembly 3.0")
-     (225 . "limits are u64 for 64-bit memories in WebAssembly 3.0"))
+     (225 . "limits are u64 for 64-bit memories in WebAssembly 3.0")
+     (525 . "limits are u64 for every memory in WebAssembly 3.0 (invalid: memory size)")
+     (533 . "limits are u64 for every memory in WebAssembly 3.0 (invalid: memory size)")
+     (541 . "limits are u64 for every memory in WebAssembly 3.0 (invalid: memory size)")
+     (550 . "limits are u64 for every memory in WebAssembly 3.0 (invalid: memory size)"))
     ("table.wast"
      (27 . "a table size past 2^32-1 reads in WebAssembly 3.0 (invalid: table size)")
      (31 . "a table size past 2^32-1 reads in WebAssembly 3.0 (invalid: table size)")
      (35 . "a table size past 2^32-1 reads in WebAssembly 3.0 (invalid: table size)"))
     ("address.wast"
-     (213 . "a memarg offset past 2^32-1 reads in WebAssembly 3.0 (invalid: offset out of range)")))
-  "wg-2.0 file name -> ((line . reason) ...), in script order: the commands
-WebAssembly 3.0 makes valid or well-formed.")
+     (213 . "a memarg offset past 2^32-1 reads in WebAssembly 3.0 (invalid: offset out of range)"))
+    ("data.wast"
+     (88 . "extended constants: a data offset reads any immutable global in WebAssembly 3.0")
+     (92 . "extended constants: a data offset reads any immutable global in WebAssembly 3.0"))
+    ("elem.wast"
+     (170 . "extended constants: an element offset reads any immutable global in WebAssembly 3.0")
+     (174 . "extended constants: an element offset reads any immutable global in WebAssembly 3.0"))
+    ("global.wast"
+     (272 . "the message is \"immutable global\" in WebAssembly 3.0")
+     (277 . "the message is \"immutable global\" in WebAssembly 3.0")
+     (351 . "extended constants: a global's init reads the globals before it in WebAssembly 3.0")
+     (355 . "extended constants: a global's init reads the globals before it in WebAssembly 3.0")))
+  "wg-2.0 file name -> ((line . reason) ...), in script order: the commands whose
+expectation WebAssembly 3.0 changed (now valid, well-formed, or refused with
+another message).")
 
 (defun spec-superseded-commands (path)
   "((line . reason) ...) of the commands of the wg-2.0 fixture file PATH that

@@ -1,6 +1,6 @@
 (in-package #:wasm-protocol)
 
-;;; WRITE-WASM: the canonical WebAssembly 2.0 binary of a module model, with the
+;;; WRITE-WASM: the canonical WebAssembly 3.0 binary of a module model, with the
 ;;; name section and the cl-stack.comments section.
 
 (defun encode-error (node control &rest args)
@@ -191,7 +191,7 @@ size) or an implicit (params . results)."
 (defun out-opcode (sink insn)
   (let ((code (gethash (instruction-op insn) *opcode-by-op*)))
     (unless code
-      (encode-error insn "~(~A~) has no 2.0 encoding" (instruction-op insn)))
+      (encode-error insn "~(~A~) has no binary encoding" (instruction-op insn)))
     (out-byte sink (car code))
     (when (cdr code) (out-u sink (cdr code)))))
 
@@ -352,11 +352,16 @@ size) or an implicit (params . results)."
             (out-u sink (type-index-of (tag-type-use desc) import))))))
 
 (defun ref-func-items-p (elem)
-  (and (equal (and (elem-ref-type elem) (val-type-designator (elem-ref-type elem))) :funcref)
-       (every (lambda (item)
-                (and (consp item) (null (cdr item))
-                     (eq :ref.func (instruction-op (first item)))))
-              (elem-items elem))))
+  "ELEM has type (ref func) and only ref.func items: the function-index form
+(flags 0-3), which reads back as (ref func)."
+  (let ((type (elem-ref-type elem)))
+    (and (typep type 'ref-type)
+         (not (ref-type-nullable type))
+         (eq :func (ref-type-heap-type type))
+         (every (lambda (item)
+                  (and (consp item) (null (cdr item))
+                       (eq :ref.func (instruction-op (first item)))))
+                (elem-items elem)))))
 
 (defun out-elem (sink elem)
   (let* ((funcs (ref-func-items-p elem))
@@ -739,7 +744,7 @@ the custom-section fields in written order."
     (sink-octets sink)))
 
 (defun write-wasm (module &key stream (names t) (comments t))
-  "Write MODULE as a WebAssembly 2.0 binary. STREAM NIL returns a fresh octet
+  "Write MODULE as a WebAssembly (3.0) binary. STREAM NIL returns a fresh octet
 vector; a binary output stream or a pathname (created or superseded) gets the
 octets and MODULE is returned. NAMES writes the name section, COMMENTS the
 cl-stack.comments section."

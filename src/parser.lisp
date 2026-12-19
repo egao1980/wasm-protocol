@@ -325,14 +325,15 @@ keyword of TABLE."
           (t :i32))))
 
 (defun parse-limits (c &optional (address-type :i32) table)
-  "Limits with ADDRESS-TYPE: u32 bounds for an :i32 memory, u64 for :i64 and for
-any TABLE (3.0 reads a table size past 2^32-1; the validator refuses it)."
-  (flet ((bound () (if (or table (eq address-type :i64)) (parse-u64 c) (parse-u32 c))))
-    (let* ((minimum (bound))
-           (maximum (when (and (tok-p (cpeek c)) (eq (tok-kind (cpeek c)) :num))
-                      (bound))))
-      (make-instance 'limits :minimum minimum :maximum maximum
-                             :address-type address-type))))
+  "Limits with ADDRESS-TYPE. The text format reads u64 bounds for every memory
+and table (WebAssembly 3.0): the validator refuses a size past the address
+type's range (\"memory size\", \"table size\"). TABLE is accepted for callers."
+  (declare (ignore table))
+  (let* ((minimum (parse-u64 c))
+         (maximum (when (and (tok-p (cpeek c)) (eq (tok-kind (cpeek c)) :num))
+                    (parse-u64 c))))
+    (make-instance 'limits :minimum minimum :maximum maximum
+                           :address-type address-type)))
 
 (defun parse-global-type (c)
   (if (head-p (cpeek c) "mut")
@@ -675,7 +676,7 @@ number followed by another number or by offset= / align=."
                          (syntax-error-at tok "malformed offset ~A" text)))))
     (multiple-value-bind (text tok) (prefixed-kw c "align=")
       (when text
-        (let ((a (parse-u32-text text)))
+        (let ((a (parse-u64-text text)))
           (unless (and a (plusp a) (zerop (logand a (1- a))))
             (syntax-error-at tok "alignment must be a power of two: ~A" text))
           (setf align a))))
@@ -980,7 +981,8 @@ comptype)."
            (syntax-error-at (or group (cur-end c)) "unexpected token ~A: expected (elem ...)"
                             (item-text group)))
          (let* ((gc (enter group))
-                (items (if (idx-tok-p (cpeek gc)) (parse-func-idxs gc) (parse-elem-exprs gc)))
+                (func-idxs (idx-tok-p (cpeek gc)))
+                (items (if func-idxs (parse-func-idxs gc) (parse-elem-exprs gc)))
                 (n (length items))
                 (table (note-def (make-instance 'table :name name
                                                        :limits (make-instance 'limits :minimum n
@@ -995,9 +997,9 @@ comptype)."
                                         :mode :active :table (target-idx table name :table)
                                         :offset (zero-offset address-type)
                                         :ref-type (let ((heap (ref-type-heap-type ref-type)))
-                                                    (if (keywordp heap)
-                                                        (make-instance 'ref-type :nullable t :heap-type heap)
-                                                        ref-type))
+                                                    (cond ((and func-idxs (keywordp heap)) (ref-func-type)) ; (elem x*) is func x*
+                                                          ((keywordp heap) (make-instance 'ref-type :nullable t :heap-type heap))
+                                                          (t ref-type)))
                                         :items items))))))
       (t
        (let* ((limits (parse-limits c address-type t))
@@ -1131,6 +1133,10 @@ comptype)."
         (parse-instrs (enter item))
         (parse-folded item))))
 
+(defun ref-func-type ()
+  "(ref func): the type of an element list of function indices (WebAssembly 3.0)."
+  (make-instance 'ref-type :nullable nil :heap-type :func))
+
 (defun parse-elem-field (c)
   (let* ((id (opt-id c))
          (item (cpeek c))
@@ -1151,12 +1157,13 @@ comptype)."
     (let ((next (cpeek c))
           ref-type items)
       (cond ((kw-p next "func")
+             ;; WebAssembly 3.0: `func x*` is (ref func) (ref.func x)*
              (cnext c)
-             (setf ref-type (make-val-type :funcref) items (parse-func-idxs c)))
+             (setf ref-type (ref-func-type) items (parse-func-idxs c)))
             ((ref-type-kw-p next)
              (setf ref-type (parse-val-type c *ref-types*) items (parse-elem-exprs c)))
             ((and (eq mode :active) (not explicit-table))
-             (setf ref-type (make-val-type :funcref) items (parse-func-idxs c)))
+             (setf ref-type (ref-func-type) items (parse-func-idxs c)))
             (t (syntax-error-at (cwhere c) "unexpected token ~A: expected an element list"
                                 (item-text next))))
       (list (note-def (make-instance 'element-segment :name (id-name id) :mode mode
@@ -1473,6 +1480,9 @@ head and $ID (the id token or NIL)."
                (setf (slot-value module 'trailing-comments)
                      (append (node-trailing-comments module) (drain)))
                module))
+            ((null first)
+             ;; no fields at all (e.g. only comments or annotations): the empty module
+             (make-instance 'wasm-module :fields '() :trailing-comments (drain)))
             ((field-group-p first)
              (multiple-value-bind (fields refs uses wide) (parse-module-fields c (make-mctx))
                (let ((trailing (drain)))

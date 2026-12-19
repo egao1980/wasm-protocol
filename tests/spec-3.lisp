@@ -4,10 +4,9 @@
 ;;; frozen wg-3.0 fixtures (tests/fixtures/spec-3.0/, the files of the slices
 ;;; shipped so far) through the same checks as the 2.0 suite.
 
-(defparameter *spec-3-file-count* 175
-  "Files in tests/fixtures/spec-3.0/ after slice 6 (multi-memory 41, memory64 25,
-tail calls 2, typed function references 13, exceptions 6, SIMD 59, relaxed SIMD 7,
-GC 22: gc/*.wast 17, type-canon, type-equivalence, type-rec, exceptions/tag, ref_null).")
+(defparameter *spec-3-file-count* 258
+  "Files in tests/fixtures/spec-3.0/: the whole test/core/ of wg-3.0 (every .wast
+file; simd/meta/ holds generator scripts only).")
 
 (defun spec-3-files ()
   "The wg-3.0 fixture files; NIL (and a failing count) while the suite is unknown."
