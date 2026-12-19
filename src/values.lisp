@@ -187,21 +187,38 @@ or :nan. No NaN ever passes through a host float."
 
 ;;; Conversion
 
-(defun ref-value-fits-p (value heap)
-  "Non-null VALUE is a reference of heap type HEAP. An externref is any object; an
-anyref any object but a function or an exception; a type index a function, struct
-or array (its exact type is the engine's to check)."
+(defmethod value-type-identity ((function function-extern))
+  (extern-type-identity function))
+
+(defun value-heap-type (value)
+  "The heap type of non-null VALUE: its identity, else the abstract heap type of
+its class; a host object is :any."
+  (or (value-type-identity value)
+      (typecase value
+        (i31 :i31)
+        (gc-struct :struct)
+        (gc-array :array)
+        (function-extern :func)
+        (exception-object :exn)
+        (t :any))))
+
+(defun ref-value-matches-p (value heap)
+  "Non-null Lisp VALUE is a reference of heap type HEAP (an abstract heap type
+keyword or a canonical-type). Any value is an externref; otherwise VALUE's
+identity (VALUE-TYPE-IDENTITY), an i31, an engine's GC object or function, an
+exception, or a host object as :any, against the heap-type order."
   (case heap
     (:extern t)
-    (:exn (typep value 'exception-object))
-    (:func (typep value 'function-extern))
-    (:any (not (typep value '(or function-extern exception-object))))
-    (:eq (typep value '(or i31 gc-struct gc-array)))
-    (:i31 (typep value 'i31))
-    (:struct (typep value 'gc-struct))
-    (:array (typep value 'gc-array))
     ((:none :nofunc :noextern :noexn :bot) nil)
-    (t (typep value '(or function-extern gc-struct gc-array)))))
+    (t (heap-type-subtype-p (value-heap-type value) heap))))
+
+(defun ref-value-fits-p (value heap)
+  "Non-null VALUE is a reference of heap type HEAP, a keyword or a type index.
+A type index (no type context here) takes any function, struct or array: its
+exact type is the engine's to check."
+  (if (typep heap 'idx)
+      (typep value '(or function-extern gc-struct gc-array))
+      (ref-value-matches-p value heap)))
 
 (defun to-wasm-value (value type)
   "VALUE as a wasm value of TYPE (a val-type or :i32 :i64 :f32 :f64 :v128

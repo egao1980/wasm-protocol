@@ -323,7 +323,7 @@ for the first error, in the reference interpreter's order. A handler that
 invokes SKIP-FIELD goes on with the next field."
   (check-type module wasm-module)
   (let ((fields (module-fields module))
-        (*type-key-cache* (make-hash-table :test 'equal)))
+        (*identity-cache* (make-hash-table :test 'eq)))
     (check-fields (make-context fields module) fields :module)
     module))
 
@@ -337,7 +337,7 @@ RESULTS, a branch to the outermost label or a return is an error."
   (declare (type list locals))
   (let ((ctx (make-context (and module (module-fields module)) module))
         (end (if results-p results :unknown))
-        (*type-key-cache* (make-hash-table :test 'equal)))
+        (*identity-cache* (make-hash-table :test 'eq)))
     (setf (vctx-inferring ctx) t
           (vctx-locals ctx) (coerce locals 'simple-vector)
           (vctx-param-count ctx) (length locals)
@@ -405,7 +405,9 @@ types are read in its own context."
                (not (func-types-equivalent-across-p a mine b theirs))))
         (type-def (let ((n (position new mine))
                         (m (and theirs (position old theirs))))
-                    (not (and n m (equal (type-key mine n) (type-key theirs m))))))
+                    (not (and n m
+                              (let ((a (svref (context-identities mine) n)))
+                                (and a (eq a (svref (context-identities theirs) m))))))))
         (t nil)))))
 
 (defun field-references (field)
@@ -495,7 +497,7 @@ WASM-VALIDATION-ERROR; SKIP-FIELD goes on with the next field."
              (unless (eq (class-of new) (class-of old))
                (error "Cannot redefine ~A as ~A: different classes." old new)))
     (let* ((merged (merge-fields old-fields list replaces))
-           (*type-key-cache* (make-hash-table :test 'equal))
+           (*identity-cache* (make-hash-table :test 'eq))
            (ctx (make-context merged module)))
       (check-fields ctx (append list (changed-dependents replaces module ctx list)) :fields)
       fields)))
