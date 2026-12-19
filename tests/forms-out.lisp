@@ -132,3 +132,17 @@ fresh package."
         (let* ((forms (wat-forms mod :package p :style style))
                (back (printed-and-read forms p)))
           (ok (wasm-equal mod (read-wat-forms back)) (format nil "~(~A~)" style)))))))
+
+(deftest forms-3.0-ids-and-annotations
+  (ok (same-input-p '((module (func $f (@name "x") (result i32) (@foo bar) (i32.const 1))))
+                    "(module (func $f (@name `x`) (result i32) (@foo bar) (i32.const 1)))")
+      "annotations are dropped, as in text")
+  (ok (same-input-p `((func (:id ,(format nil "a b~Cc" #\Tab))) (func (call (:id ,(format nil "a b~Cc" #\Tab)))))
+                    "(func $`a b\\09c`) (func (call $`a b\\09c`))")
+      "(:id ...) for a quoted id")
+  (let ((name (coerce (list (code-char #xf61a) (code-char #xf4a9)) 'string)))
+    (with-scratch-package (p)
+      (let ((forms (wat-forms (read-wat-input (format nil "(func $\"~A\")" name)) :package p)))
+        (ok (equal `((:func (:id ,name))) (keywordized forms))
+            "a non-ASCII id comes out as (:id ...)")
+        (ok (equal name (func-name (first (read-wat-forms forms)))))))))

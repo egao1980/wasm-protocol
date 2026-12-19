@@ -6,11 +6,12 @@
 
 (defun symbol-form (text package)
   "The symbol of PACKAGE whose token text (SYMBOL-TOKEN-TEXT) is TEXT, or NIL
-when no symbol reads back as TEXT."
+when no symbol reads back as TEXT. Only a run of idchars: anything else (a
+quoted id's blanks or non-ASCII letters) needs (:id ...) or (:token ...)."
   (let ((name (string-upcase text)))
-    (when (and (string= text (symbol-token-text name))
-               (not (find-if (lambda (c) (or (lexer-blank-p c) (member c '(#\( #\) #\; #\"))))
-                             text)))
+    (when (and (plusp (length text))
+               (every #'idchar-p text)
+               (string= text (symbol-token-text name)))
       (let ((symbol (intern name package)))
         ;; NIL (CL:NIL in a package using CL) is the empty list, no symbol item
         (and symbol (string= name (symbol-name symbol)) symbol)))))
@@ -78,11 +79,27 @@ Otherwise (WAT-FORMS) number tokens are integers, or floats of WIDTH."
              (t (symbol-or-token text package))))
       (t (symbol-or-token text package)))))
 
+(defun group-forms (group package exact)
+  "The form of GROUP. A head token @x (not @custom) is no annotation here (the
+lexer drops those), so it stays (:token \"@x\"): a symbol head @x is an
+annotation that forms in drop."
+  (let ((forms (items-forms (grp-items group) package exact))
+        (head (find-if-not #'comment-tok-p (grp-items group))))
+    (if (and (tok-p head)
+             (> (length (tok-text head)) 1)
+             (char= #\@ (char (tok-text head) 0))
+             (string/= (tok-text head) "@custom"))
+        (let ((pos (position head (grp-items group))))
+          (append (subseq forms 0 pos)
+                  (list (list :token (tok-text head)))
+                  (nthcdr (1+ pos) forms)))
+        forms)))
+
 (defun items-forms (items package exact)
   "The forms of the lexer's ITEMS (tokens and groups), symbols in PACKAGE."
   (let ((width nil))
     (loop for item in items
-          collect (cond ((grp-p item) (items-forms (grp-items item) package exact))
+          collect (cond ((grp-p item) (group-forms item package exact))
                         ((eq :lc (tok-kind item)) (list :comment (tok-text item)))
                         ((eq :bc (tok-kind item)) (list :block-comment (tok-text item)))
                         (t (prog1 (tok-form item package exact width)

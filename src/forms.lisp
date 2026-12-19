@@ -114,6 +114,24 @@ lower-case letter, else NAME."
                  ((atom (cdr fast)) (return nil))
                  ((and (not first) (eq slow fast)) (return nil)))))
 
+(defun annotation-form-p (form)
+  "FORM is an annotation group, (@id ...) other than (@custom ...): dropped, as
+the lexer drops it from text."
+  (and (consp form)
+       (symbolp (first form))
+       (first form)
+       (not (keywordp (first form)))
+       (let ((text (symbol-token-text (symbol-name (first form)))))
+         (and (> (length text) 1)
+              (char= #\@ (char text 0))
+              (string/= text "@custom")))))
+
+(defun form-items (forms)
+  "The items of the list FORMS, annotation groups dropped."
+  (loop for form in forms
+        unless (annotation-form-p form)
+          collect (form-item form)))
+
 (defun form-item (form)
   "The token or group FORM stands for."
   (typecase form
@@ -129,7 +147,7 @@ lower-case letter, else NAME."
      (if (keywordp (first form))
          (directive-tok form)
          (let ((group (make-grp (loose-tok :lp "("))))
-           (setf (grp-items group) (mapcar #'form-item form)
+           (setf (grp-items group) (form-items form)
                  (grp-close group) (loose-tok :rp ")"))
            group)))
     (t (malformed-form form "not a WAT form"))))
@@ -138,7 +156,7 @@ lower-case letter, else NAME."
   "The lexer's top-level items (tokens and groups) for the list of FORMS."
   (unless (proper-list-p forms)
     (malformed-form forms "not a proper list of items"))
-  (mapcar #'form-item forms))
+  (form-items forms))
 
 (defun read-wat-forms (items &key module redefine func)
   "Read ITEMS, a list of top-level WAT items written as Lisp forms, as

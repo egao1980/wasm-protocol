@@ -166,6 +166,54 @@ A REPL sends pieces of a module: a new function, or a few bare instructions. `re
 
 `split-wat-input` cuts mixed input into its top-level items, and `read-wat-input … :redefine t` reads a field that replaces one of the same name. [repl-backend-wasm](https://github.com/egao1980/repl-backend-wasm) is built on these.
 
+## Write WAT as Lisp forms
+
+WAT is already s-expressions, so it can be written as Lisp lists instead of a string. Symbols stand for WAT words by name (`i32.add`, `$sum`, `offset=4`), Lisp strings are WAT strings, numbers are numbers, and `(:comment "…")` is a comment. Build the forms with backquote and Lisp values go in without `format`. The `wat` macro reads them:
+
+```lisp
+(stack-wasm:wat `(module
+                   ,@(loop for i below 3
+                           collect `(func (export ,(format nil "sq~D" i)) (result i32)
+                                      (:comment ,(format nil " ~D squared" i))
+                                      (i32.const ,(* i i))))))
+```
+
+`write-wat` of that module:
+
+```wat
+(module
+  (func (result i32)
+    ;; 0 squared
+    (i32.const 0)
+  )
+  (export "sq0" (func 0))
+  ...
+```
+
+`read-wat-forms` is the function under `wat`; `read-wat`, `read-wat-input`, `instantiate`, `eval-in-frame` and `redefine-fields` take forms wherever they take text. `wat-forms` goes the other way, and the Lisp printer and reader carry the result. An id that needs its case is `(:id "Add")`; floats come out as Lisp floats of the right width; bytes that are not text as a vector:
+
+```lisp
+(let ((*print-case* :downcase))
+  (prin1 (stack-wasm:wat-forms (stack-wasm:read-wat "(module
+  (func $Add (param $x f32) (result f32) ;; one and a half more
+    (f32.add (local.get $x) (f32.const 1.5)))
+  (memory 1) (data (i32.const 0) \"hi\\00\"))"))))
+;; ((module
+;;   (func (:id "Add") (param $x f32) (result f32)
+;;    (:comment " one and a half more") (f32.add (local.get $x) (f32.const 1.5)))
+;;   (memory 1) (data (memory 0) (offset (i32.const 0)) #(104 105 0))))
+```
+
+For WAT exactly as written (comments, case-sensitive ids, WAT number syntax) there is an opt-in reader macro. `wat-readtable` returns a new readtable with `#w`; nothing changes until you use it, e.g. with `(eval-when (:compile-toplevel :load-toplevel :execute) (setf *readtable* (stack-wasm:wat-readtable)))` at the top of a file:
+
+```lisp
+#w(func $Add (param $X i32) (result i32) ;; kept
+    (i32.add (local.get $X) (i32.const 0x2a)))
+;; reads as
+;; (FUNC (:ID "Add") (PARAM (:ID "X") I32) (RESULT I32) (:COMMENT " kept")
+;;  (I32.ADD (LOCAL.GET (:ID "X")) (I32.CONST |0X2A|)))
+```
+
 ## Same type, two modules
 
 When two modules define the same type, linking and casts treat them as one. `module-type-identities` gives each type of a module an interned identity, so equal types are `EQ` across modules, engines and threads:
@@ -207,6 +255,9 @@ Short lists by task. The full contract, with every accessor and the exact rules,
 | `write-wat` | Print a module, node or type as WAT, `:style :folded` (default) or `:flat`. `:module` lets instructions outside it fold (`struct.new`, `call`). |
 | `read-wat-input` | REPL input (fields or instructions) against an existing module. |
 | `split-wat-input` | The top-level items of REPL input as `(kind start end)`. |
+| `read-wat-forms`, `wat` | WAT written as Lisp forms: a function and a macro. |
+| `wat-forms` | A module, node or instructions as Lisp forms that read back equal. |
+| `wat-readtable` | A new readtable with `#w`: exact literal WAT in Lisp source. |
 | `read-wast` | A `.wast` spec test script. |
 | `read-wasm` / `write-wasm` | The binary format: octets, a stream or a file. |
 | `module-binary-form` | What a module looks like after a save and load. |
