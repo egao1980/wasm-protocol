@@ -325,23 +325,23 @@ wasm-link-error message."
 
 (deftest identity-snapshot-gc-constant
   ;; #42: a struct made by another module is saved with this module's equivalent
-  ;; type; one reachable twice, or with no identity, has no constant form.
+  ;; type; one with no identity has no constant form. Through VALUE-CONSTANT
+  ;; (#53); shared and cyclic objects: tests/value-constant.lisp.
   (let* ((other (m "(module (type $p (struct (field i32))))"))
          (def (first (module-types other)))
          (id (svref (module-type-identities other) 0))
          (instance (make-instance 'wasm-instance
                                   :module (m "(module (type $f (func)) (type $q (struct (field i32))))")))
-         (space (wasm-protocol::make-func-space instance))
+         (structref (make-instance 'ref-type :nullable t :heap-type :struct))
          (s (make-tid-struct def '(7) id))
-         (insns (wasm-protocol::gc-value-constant s space)))
+         (insns (value-constant s structref instance)))
     (ok (equal '(:i32.const :struct.new) (mapcar #'instruction-op insns))
         "field constants, then struct.new")
     (ok (eql 1 (idx-value (first (instruction-args (second insns)))))
         "struct.new names the equivalent type $q (index 1)")
-    (ok (null (wasm-protocol::gc-value-constant s space))
-        "the same struct reached a second time has no constant form")
-    (ok (null (wasm-protocol::gc-value-constant (make-tid-struct def '(7) nil)
-                                                (wasm-protocol::make-func-space instance)))
+    (ok (equal "q" (idx-name (first (instruction-args (second insns)))))
+        "by its $name")
+    (ok (null (value-constant (make-tid-struct def '(7) nil) structref instance))
         "a foreign struct with no identity has no constant form")))
 
 ;;; No exponential walk (#41)

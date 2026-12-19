@@ -110,7 +110,7 @@ changed."
             (func-space-map space) map)))
   space)
 
-(defun value-constant (value val-type space)
+(defun space-value-constant (value val-type space)
   "The constant instructions (a list) for VALUE of VAL-TYPE, or NIL when it has
 none. A GC struct or array becomes struct.new / array.new_fixed over its fields;
 one reached twice (shared, or a cycle) has no constant form."
@@ -152,7 +152,7 @@ caller signals WASM-SNAPSHOT-VALUE-ERROR, and USE-NULL saves ref.null instead."
            (let ((storage (field-type-storage field)))
              (if (keywordp storage)
                  (list (const-insn :i32.const (wasm-signed element 32)))
-                 (value-constant element storage space))))
+                 (space-value-constant element storage space))))
          (type-index (def gc-value)
            ;; The definition itself, else the same canonical type in this module (a
            ;; struct or array made by another module, #42).
@@ -160,7 +160,11 @@ caller signals WASM-SNAPSHOT-VALUE-ERROR, and USE-NULL saves ref.null instead."
              (or (position def (module-types module))
                  (let ((id (value-type-identity gc-value)))
                    (and id (position id (context-identities module)
-                                     :end (length (module-types module)))))))))
+                                     :end (length (module-types module))))))))
+         (type-idx (k)
+           ;; Type K of the instance's module, by its $name when it has one.
+           (let ((module (instance-module (func-space-instance space))))
+             (make-idx k :name (type-def-name (nth k (module-types module)))))))
     (cond ((typep value 'i31)
            (list (const-insn :i32.const (i31-value value)) (op :ref.i31)))
           ((gethash value (func-space-seen space)) nil)
@@ -173,7 +177,7 @@ caller signals WASM-SNAPSHOT-VALUE-ERROR, and USE-NULL saves ref.null instead."
                                           for i from 0
                                           collect (or (field-insns field (gc-struct-field value i))
                                                       (return-from gc-value-constant nil))))))
-                 (and k (append (apply #'append parts) (list (op :struct.new (make-idx k))))))
+                 (and k (append (apply #'append parts) (list (op :struct.new (type-idx k))))))
                (let* ((def (gc-array-type value))
                       (k (type-index def value))
                       (field (array-type-field (type-def-type def)))
@@ -182,12 +186,23 @@ caller signals WASM-SNAPSHOT-VALUE-ERROR, and USE-NULL saves ref.null instead."
                                           collect (or (field-insns field (gc-array-element value i))
                                                       (return-from gc-value-constant nil))))))
                  (and k (append (apply #'append parts)
-                                (list (op :array.new_fixed (make-idx k) n))))))))))
+                                (list (op :array.new_fixed (type-idx k) n))))))))))
+
+(defun value-constant (value val-type instance)
+  "The constant instructions (a list) that build VALUE, a wasm value of VAL-TYPE as
+INVOKE gives it, in INSTANCE: i32.const ... v128.const, ref.null, ref.func of a
+function in INSTANCE's function space (by its $name), ref.i31, struct.new and
+array.new_fixed over a tree of GC objects whose types INSTANCE's module has, and
+extern.convert_any of one as an externref. NIL when VALUE has no constant form:
+a host externref or anyref, an exnref, a function not in INSTANCE, a GC object
+reached twice (shared or cyclic: a constant would build copies, losing EQ), or one
+whose type the module lacks. Print the list with WRITE-WAT and :MODULE."
+  (space-value-constant value val-type (make-func-space instance)))
 
 (defun resolve-value (instance extern index value val-type space where)
   "VALUE's constant instructions (a list); else signal wasm-snapshot-value-error.
 NIL when USE-NULL was taken."
-  (or (value-constant value val-type space)
+  (or (space-value-constant value val-type space)
       (restart-case
           (error 'wasm-snapshot-value-error
                  :instance instance :extern extern :index index :value value

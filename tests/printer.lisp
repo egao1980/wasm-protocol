@@ -67,6 +67,51 @@
       (ok (eq mod result) "returns OBJECT when STREAM is given")
       (ok (contains "i32.add" (get-output-stream-string out))))))
 
+(deftest write-wat-types
+  ;; wasm-protocol#29: types print as WAT text, one line.
+  (ok (equal (format nil "i32~%") (write-wat (make-val-type :i32))))
+  (ok (equal (format nil "v128~%") (write-wat (make-val-type :v128))))
+  (ok (equal (format nil "funcref~%") (write-wat (make-val-type :funcref))))
+  (ok (equal (format nil "exnref~%") (write-wat (make-val-type :exnref))))
+  (let* ((mod (read-wat "(module (type $p (struct (field $x i32) (field (mut i64))))
+                          (type $a (array (mut i8)))
+                          (func $f (param $n i32) (param f64) (result i32) (local.get 0))
+                          (global $g (ref null $p) (ref.null $p)))"))
+         (types (module-types mod))
+         (f (first (module-funcs mod)))
+         (g (first (module-globals mod))))
+    (ok (equal (format nil "(ref null $p)~%") (write-wat (global-val-type g))))
+    (ok (equal (format nil "(struct (field $x i32) (field (mut i64)))~%")
+               (write-wat (type-def-type (first types)))))
+    (ok (equal (format nil "(array (mut i8))~%") (write-wat (type-def-type (second types)))))
+    (ok (equal (format nil "(param $n i32) (param f64) (result i32)~%")
+               (write-wat (func-type-use f)))
+        "a type use: its params and results")
+    (ok (equal (format nil "(func (param f64) (result i64))~%")
+               (write-wat (make-instance 'func-type
+                                         :params (list (cons nil (make-val-type :f64)))
+                                         :results (list (make-val-type :i64))))))
+    (let ((out (make-string-output-stream))
+          (type (make-val-type :i64)))
+      (ok (eq type (write-wat type :stream out)))
+      (ok (equal (format nil "i64~%") (get-output-stream-string out)))))
+  (ok (signals (write-wat 42) 'type-error) "not a node, type or list: a type-error"))
+
+(deftest write-wat-module-context
+  ;; wasm-protocol#53: :module gives instructions outside a module its types and
+  ;; functions, so struct.new and call fold.
+  (let* ((mod (read-wat "(module (type $p (struct (field i32) (field i32)))
+                          (func $f (param i32) (result i32) (local.get 0)))"))
+         (insns (read-wat-input "i32.const 1 i32.const 2 struct.new $p" :module mod))
+         (call (read-wat-input "i32.const 7 call $f" :module mod)))
+    (ok (equal (format nil "(struct.new $p~%  (i32.const 1)~%  (i32.const 2)~%)~%")
+               (write-wat insns :module mod)))
+    (ok (equal (format nil "(call $f~%  (i32.const 7)~%)~%") (write-wat call :module mod)))
+    (ok (equal (format nil "(i32.const 1)~%(i32.const 2)~%(struct.new $p)~%") (write-wat insns))
+        "without :module struct.new does not fold")
+    (ok (equal (format nil "i32.const 1~%i32.const 2~%struct.new $p~%")
+               (write-wat insns :module mod :style :flat)))))
+
 (deftest custom-sections
   (let* ((mod (m "(module (@custom `c` `\\01\\02`) (func) (@custom `d` (after func) `x`))"))
          (cs (module-customs mod)))
