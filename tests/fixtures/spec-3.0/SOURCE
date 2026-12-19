@@ -16,3 +16,8 @@ Slice 1 (#30, multiple memories, 64-bit memories and tables):
 
 Slice 2 (#31, tail calls):
   return_call.wast, return_call_indirect.wast
+
+Slice 3 (#32, typed function references):
+  br_on_null, br_on_non_null, br_table, call_ref, linking, local_init, ref,
+  ref_as_non_null, ref_is_null, return_call_ref, table, unreached-valid (.wast),
+  bulk-memory/table-sub.wast

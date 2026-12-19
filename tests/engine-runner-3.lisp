@@ -11,11 +11,11 @@
   (ok (= 90 (length (spec-fixture-files :suite :wg-2.0))))
   (let ((files (spec-fixture-files :suite :wg-3.0))
         (directory (spec-fixture-directory :suite :wg-3.0)))
-    (ok (= 68 (length files)))
+    (ok (= 81 (length files)))
     (ok (every (lambda (f) (equal "wast" (pathname-type f))) files))
-    (ok (equal "memory64/address64.wast" (enough-namestring (first files) directory))
+    (ok (equal "br_on_non_null.wast" (enough-namestring (first files) directory))
         "sorted by path relative to the suite directory")
-    (ok (equal "return_call_indirect.wast" (enough-namestring (car (last files)) directory)))
+    (ok (equal "unreached-valid.wast" (enough-namestring (car (last files)) directory)))
     (ok (probe-file (merge-pathnames "SOURCE" directory)))))
 
 (deftest superseded-commands
@@ -42,7 +42,9 @@
   (ok (null (wast-report-skipped (run-wast "(module)" (engine)))) "script text skips nothing"))
 
 (deftest runner-names-3-files
-  (let ((file (first (spec-fixture-files :suite :wg-3.0))))
+  (let ((file (find "memory64/address64.wast" (spec-fixture-files :suite :wg-3.0)
+                    :key (lambda (f) (enough-namestring f (spec-fixture-directory :suite :wg-3.0)))
+                    :test #'equal)))
     (ok (equal "memory64/address64.wast" (wast-report-name (run-wast file (engine))))))
   (ok (equal "i32.wast" (wast-report-name (run-wast (fixture-2 "i32.wast") (engine))))))
 
