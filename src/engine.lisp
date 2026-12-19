@@ -155,16 +155,15 @@ WANTED has a max, PROVIDED has one and it is not larger."
 
 (defun import-type-identity (import module)
   "The canonical-type of IMPORT's function or tag type in MODULE's type space (an
-inline type use included), or NIL."
+inline type use included), or NIL. Cached per module under WITH-IDENTITY-CACHES."
   (let* ((desc (import-desc import))
          (use (typecase desc
                 (func (func-type-use desc))
-                (tag (tag-type-use desc)))))
-    (when use
-      (multiple-value-bind (types uses) (type-space (module-fields module))
-        (let ((n (gethash use uses)))
-          (and (integerp n) (< -1 n (length types))
-               (svref (module-type-identities types) n)))))))
+                (tag (tag-type-use desc))))
+         (n (and use (module-type-use-index module use))))
+    (when (integerp n)
+      (let ((ids (context-identities module)))
+        (and (< -1 n (length ids)) (svref ids n))))))
 
 (defun func-type-matches-p (import module extern context relation)
   "The function or tag type of EXTERN (of CONTEXT) matches IMPORT's of MODULE.
@@ -262,14 +261,15 @@ alist (module-name . provider), a provider a wasm-instance or an alist (name .
 extern); the first entry wins. Resolves every import (wasm-link-error), then
 calls ENGINE-INSTANTIATE."
   (when validate (validate-module module))
-  (let* ((resolved (mapcar (lambda (import)
-                             (multiple-value-list (resolve-import imports import module)))
-                           (module-imports module)))
-         (instance (engine-instantiate engine module (mapcar #'first resolved))))
-    (when (typep instance 'wasm-instance)
-      (setf (%instance-export-contexts instance)
-            (export-contexts module (mapcar #'second resolved))))
-    instance))
+  (with-identity-caches
+      (let* ((resolved (mapcar (lambda (import)
+                                 (multiple-value-list (resolve-import imports import module)))
+                               (module-imports module)))
+             (instance (engine-instantiate engine module (mapcar #'first resolved))))
+        (when (typep instance 'wasm-instance)
+          (setf (%instance-export-contexts instance)
+                (export-contexts module (mapcar #'second resolved))))
+        instance)))
 
 ;;; Calls
 
@@ -285,6 +285,13 @@ calls ENGINE-INSTANTIATE."
          (access-error instance "unknown function ~D" function)))
     (function-extern function)
     (t (access-error instance "not a function: ~S" function))))
+
+(defun invocable-context (instance function)
+  "The type context of FUNCTION's type when it names an export of INSTANCE (what
+INSTANTIATE recorded, else the instance's module), else NIL."
+  (when (stringp function)
+    (let ((recorded (assoc function (%instance-export-contexts instance) :test #'string=)))
+      (if recorded (cdr recorded) (instance-module instance)))))
 
 (declaim (ftype function step-call))
 
@@ -306,7 +313,8 @@ values."
                :value args
                :message (format nil "arity mismatch: ~D argument~:P, expected ~D"
                                 (if (listp args) (length args) 0) (length params))))
-      (let ((converted (mapcar #'to-wasm-value args params)))
+      (let ((converted (let ((context (invocable-context instance function)))
+                         (mapcar (lambda (arg param) (to-wasm-value arg param context)) args params))))
         (if step
             (step-call f converted :fuel fuel :max-depth max-depth)
             (call-function f converted :fuel fuel :max-depth max-depth))))))

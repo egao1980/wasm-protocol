@@ -237,6 +237,29 @@ unknown type), cached in *IDENTITY-CACHE* when bound."
             (setf (gethash context cache) (types-identities (context-types context))))
         (types-identities (context-types context)))))
 
+(defvar *type-use-cache* nil
+  "EQ hash table module -> the type use table of its TYPE-SPACE while linking, or
+NIL.")
+
+(defmacro with-identity-caches (&body body)
+  "Run BODY with *IDENTITY-CACHE* and *TYPE-USE-CACHE* bound, each to a fresh
+table unless one is bound already: the identities and type uses of a context
+are computed once in BODY (#48). BODY must not change a module it reads."
+  `(let ((*identity-cache* (or *identity-cache* (make-hash-table :test 'eq)))
+         (*type-use-cache* (or *type-use-cache* (make-hash-table :test 'eq))))
+     ,@body))
+
+(defun module-type-use-index (module use)
+  "The index of type use USE in the type space of MODULE, or NIL; the use table
+is cached in *TYPE-USE-CACHE* when bound."
+  (let* ((cache *type-use-cache*)
+         (uses (or (and cache (gethash module cache))
+                   (let ((uses (nth-value 1 (type-space (module-fields module)))))
+                     (when cache
+                       (setf (gethash module cache) uses))
+                     uses))))
+    (values (gethash use uses))))
+
 (defun heap-identity (heap context)
   "HEAP (in CONTEXT) as a keyword or a canonical-type; NIL for a type index that
 names no valid type."
