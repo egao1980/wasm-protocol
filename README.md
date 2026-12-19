@@ -27,7 +27,7 @@ What is covered, in text, binary and validation:
 - WebAssembly 2.0 core, all of it. It is checked against the 90 files of the official spec test suite (`wg-2.0`): every module reads, prints and reads back, every malformed and invalid case is refused with the spec's message.
 - These WebAssembly 3.0 features: multiple memories, 64-bit memories and tables, tail calls, typed function references, exceptions, SIMD and relaxed SIMD, garbage collection (structs, arrays, `i31`, recursive types, casts). Checked against the spec's `wg-3.0` test files for them.
 
-Not yet: extended constant expressions (a constant that reads other globals) and the rest of 3.0 outside that list ([#44](https://github.com/egao1980/wasm-protocol/issues/44)). The interpreter does not run the garbage collection instructions yet ([wasm-backend-lisp#12](https://github.com/egao1980/wasm-backend-lisp/issues/12)).
+Not yet: extended constant expressions (a constant that reads other globals) and the rest of 3.0 outside that list ([#44](https://github.com/egao1980/wasm-protocol/issues/44)). The interpreter runs all of it, garbage collection included, since [wasm-backend-lisp](https://github.com/egao1980/wasm-backend-lisp) 0.9.0.
 
 ## Install
 
