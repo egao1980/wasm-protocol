@@ -1,5 +1,5 @@
 (defsystem "wasm-protocol"
-  :version "0.17.0"
+  :version "0.18.0"
   :description "WebAssembly modules as Lisp data for cl-stack: module model, WAT text with comments, binary format, validator, engine protocol"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -28,7 +28,10 @@
                (:file "host")
                (:file "capabilities")
                (:file "debug")
-               (:file "snapshot"))
+               (:file "snapshot")
+               (:file "forms")
+               (:file "forms-out")
+               (:file "wat-reader"))
   :in-order-to ((test-op (test-op "wasm-protocol/tests"))))
 
 (defsystem "wasm-protocol/conformance"
@@ -73,6 +76,10 @@
                (:file "spec-3")
                (:file "wasm3-core")
                (:file "redefine")
+               (:file "forms")
+               (:file "forms-out")
+               (:file "wat-reader")
+               (:file "forms-spec")
                (:file "engine-package")
                (:file "test-engine")
                (:file "engine-values")
@@ -86,6 +93,7 @@
                (:file "engine-runner")
                (:file "engine-runner-spec")
                (:file "engine-runner-3")
+               (:file "forms-engine")
                (:file "debug-package")
                (:file "debug-stub-engine")
                (:file "debug-surface")
@@ -94,6 +102,7 @@
                (:file "debug-redefine")
                (:file "debug-types")
                (:file "debug-example")
+               (:file "forms-debug")
                (:file "snapshot-package")
                (:file "snapshot-surface")
                (:file "snapshot-globals")

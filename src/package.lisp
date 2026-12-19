@@ -295,6 +295,11 @@
    #:extern-type-identity
    #:value-type-identity
    #:ref-value-matches-p
-   #:value-constant))
+   #:value-constant
+   #:read-wat-forms
+   #:wat
+   #:wat-forms
+   #:wat-readtable
+   #:wat-reader-error))
 
 (in-package #:wasm-protocol)
