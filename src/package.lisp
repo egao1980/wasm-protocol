@@ -240,6 +240,9 @@
    #:wasm-snapshot-value-error-extern
    #:wasm-snapshot-value-error-index
    #:wasm-snapshot-value-error-value
-   #:split-wat-input))
+   #:split-wat-input
+   #:table-init
+   #:wasm-null-reference
+   #:wasm-null-function-reference))
 
 (in-package #:wasm-protocol)

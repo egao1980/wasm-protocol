@@ -285,14 +285,16 @@ signalling wasm-stepped before its first instruction. A list of values.")
 
 (defun live-type-changed-p (new old new-ctx old-ctx)
   "True when NEW redefining OLD changes a type a live instance relies on. Sizes
-of tables and memories may change; a bad type index is the validator's."
-  (let ((module (vctx-module new-ctx)))
+of tables and memories may change; a bad type index is the validator's. Each
+side's types are read in its own context."
+  (let ((mine (ctx-types new-ctx))
+        (theirs (ctx-types old-ctx)))
     (typecase new
       (func (let ((a (func-sig-or-nil new-ctx new))
                   (b (func-sig-or-nil old-ctx old)))
-              (and a b (not (func-types-equivalent-p a b module)))))
-      (table (not (same-types-p (list (table-ref-type new)) (list (table-ref-type old))
-                                module)))
+              (and a b (not (func-types-equivalent-across-p a mine b theirs)))))
+      (table (not (same-types-across-p (list (table-ref-type new)) mine
+                                       (list (table-ref-type old)) theirs)))
       ((or memory element-segment data-segment) nil)
       (t (type-changed-p new old new-ctx old-ctx)))))
 

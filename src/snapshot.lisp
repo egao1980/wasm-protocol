@@ -123,7 +123,7 @@ changed."
     (ref-type
      (let ((heap (ref-type-heap-type val-type)))
        (cond ((eq value :null) (const-insn :ref.null heap))
-             ((and (eq heap :func) (typep value 'function-extern))
+             ((and (not (eq heap :extern)) (typep value 'function-extern))
               (func-space-ensure space)
               (let ((k (gethash value (func-space-map space))))
                 (and k (const-insn :ref.func

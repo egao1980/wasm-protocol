@@ -59,7 +59,8 @@ the initarg is the keyword named like SLOT."
 (define-node ref-type (val-type)
   ((nullable ref-type-nullable t)
    (heap-type ref-type-heap-type))
-  "A reference type: NULLABLE flag and HEAP-TYPE (:func or :extern).")
+  "A reference type: NULLABLE flag and HEAP-TYPE: :func, :extern, or an idx (a
+type index as written, name kept).")
 
 (defun make-val-type (designator)
   "The value type named by DESIGNATOR: :i32 :i64 :f32 :f64 :funcref :externref."
@@ -115,8 +116,9 @@ the initarg is the keyword named like SLOT."
 (define-node table (wasm-node)
   ((name table-name)
    (limits table-limits)
-   (ref-type table-ref-type))
-  "A table.")
+   (ref-type table-ref-type)
+   (init table-init))
+  "A table. INIT is its init expression (a list of instructions), NIL for null.")
 
 (define-node memory (wasm-node)
   ((name memory-name)
