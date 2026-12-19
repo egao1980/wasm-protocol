@@ -264,7 +264,6 @@
   (loop for (wat message)
           in '(("(module (func) (export `a` (func 0)) (export `a` (func 0)))" "duplicate export name")
                ("(module (func (param i32)) (start 0))" "start function")
-               ("(module (memory 0) (memory 0))" "multiple memories")
                ("(module (global i32 (i32.const 0)) (func (global.set 0 (i32.const 1))))"
                 "global is immutable")
                ("(module (func $f) (func (drop (ref.func $f))))" "undeclared function reference")

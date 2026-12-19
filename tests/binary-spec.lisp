@@ -104,4 +104,4 @@ or not, without the 2.0 commands WebAssembly 3.0 changed."
                                   (cons (wast-command-line c) condition)
                                   (wast-command-line c)))))
         (ok (null failures) (report path failures "assert_malformed binary not signalled"))))
-    (ok (= 709 total) (format nil "~D malformed binary modules (10 superseded by 3.0)" total))))
+    (ok (= 702 total) (format nil "~D malformed binary modules (17 superseded by 3.0)" total))))
