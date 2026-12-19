@@ -314,7 +314,9 @@ fields (read with :redefine against the instance's module) or a list of field
 nodes with REPLACES ((NEW . OLD) ...). The protocol checks :redefine, refuses
 imports, starts and type changes (wasm-access-error), validates, then calls
 ENGINE-REDEFINE-FIELDS with a fresh merged module, which becomes the instance's
-module. Returns the fields.")
+module. A wasm-trap signalled by the engine (an active segment out of bounds)
+makes the merged module the instance's module before any handler runs; any
+other error leaves the old one. Returns the fields.")
   (:method (instance source &key replaces)
     (declare (ignore instance source replaces))
     (reserved-not-supported 'redefine-fields))
@@ -334,7 +336,12 @@ module. Returns the fields.")
       (let ((merged (make-instance 'wasm-module
                                    :name (module-name module)
                                    :fields (merge-fields (module-fields module) fields replaces))))
-        (engine-redefine-fields instance fields replaces merged)
+        ;; A trap here comes from an active segment: the engine installed the
+        ;; functions and globals before it (#22), so the instance runs MERGED.
+        (handler-bind ((wasm-trap (lambda (c)
+                                    (declare (ignore c))
+                                    (setf (slot-value instance 'module) merged))))
+          (engine-redefine-fields instance fields replaces merged))
         (setf (slot-value instance 'module) merged)
         fields))))
 

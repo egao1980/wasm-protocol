@@ -1,0 +1,87 @@
+(in-package #:wasm-protocol/snapshot-tests)
+
+;;; Slice 6: globals in the snapshot.
+
+(defparameter *globals-module*
+  "(module
+  (import `env` `h` (func $h))
+  (import `env` `g` (global $ig (mut i32)))
+  (import `p` `c` (global $ic i32))
+  (func $f (export `f`))
+  (global $a (mut i32) (i32.const 0))
+  (global $b (mut i64) (i64.const 0))
+  (global $c (mut f32) (f32.const 0))
+  (global $d (mut f64) (f64.const 0))
+  (global $e (mut funcref) (ref.null func))
+  (global $g (mut funcref) (ref.null func))
+  (global $x (mut externref) (ref.null extern))
+  (global $fr (mut funcref) (ref.func $f))
+  (global $k i32 (i32.const 7))
+  (global $ki i32 (global.get $ic))
+  (global $big (mut i32) (i32.const 0)))"
+  "Imported globals 0 and 1; defined globals 2 ($a) to 12 ($big).")
+
+(defun globals-instance ()
+  (let ((provider (inst "(module (global (export `c`) i32 (i32.const 11)))")))
+    (inst *globals-module*
+          :imports `(("env" . (("h" . ,(host '() '() (lambda () '())))
+                               ("g" . ,(make-instance 'counted-global))))
+                     ("p" . ,provider)))))
+
+(defun set-global (instance index value)
+  (setf (global-value (instance-extern instance :global index)) value))
+
+(defun changed-globals-instance ()
+  (let ((instance (globals-instance)))
+    (set-global instance 2 -5)
+    (set-global instance 3 (- (expt 2 63)))
+    (set-global instance 4 (make-wasm-float :f32 #x7fa00001))
+    (set-global instance 5 (make-wasm-float :f64 #xfff8000000000123))
+    (set-global instance 6 (instance-extern instance :func 1))
+    (set-global instance 7 (instance-extern instance :func 0))
+    (set-global instance 9 :null)
+    (set-global instance 12 2147483647)
+    instance))
+
+(deftest snapshot-mutable-globals
+  (let* ((instance (changed-globals-instance))
+         (snapshot (snapshot-instance instance))
+         (globals (module-globals snapshot)))
+    (ok (typep snapshot 'wasm-module))
+    (ok (= 11 (length globals)) "the defined globals, in order")
+    (ok (equal '("a" "b" "c" "d" "e" "g" "x" "fr" "k" "ki" "big")
+               (mapcar #'global-name globals))
+        "names kept")
+    (ok (every #'global-mutable (subseq globals 0 8)))
+    (ok (equal '((:i32.const -5)) (init-form (nth 0 globals))) "negative i32, signed")
+    (ok (equal '((:i64.const -9223372036854775808)) (init-form (nth 1 globals)))
+        "negative i64, signed")
+    (ok (equal '((:f32.const #x7fa00001)) (init-form (nth 2 globals))) "f32 NaN payload kept")
+    (ok (equal '((:f64.const #xfff8000000000123)) (init-form (nth 3 globals)))
+        "f64 NaN payload kept")
+    (ok (equal '((:ref.func (:idx 1 "f"))) (init-form (nth 4 globals)))
+        "ref.func of a defined function, with its name")
+    (ok (equal '((:ref.func (:idx 0 "h"))) (init-form (nth 5 globals)))
+        "ref.func of an imported function: imports first")
+    (ok (equal '((:ref.null :extern)) (init-form (nth 6 globals))) "null externref")
+    (ok (equal '((:ref.null :func)) (init-form (nth 7 globals))) "a funcref set to null")
+    (ok (equal '((:i32.const 2147483647)) (init-form (nth 10 globals))))))
+
+(deftest snapshot-immutable-globals-unchanged
+  (let* ((instance (changed-globals-instance))
+         (snapshot (snapshot-instance instance))
+         (globals (module-globals snapshot))
+         (original (module-globals (instance-module instance))))
+    (ok (not (global-mutable (nth 8 globals))))
+    (ok (equal '((:i32.const 7)) (init-form (nth 8 globals))))
+    (ok (equal '((:global.get (:idx 1 "ic"))) (init-form (nth 9 globals)))
+        "an init that reads an import stays as written")
+    (ok (wasm-equal (nth 9 original) (nth 9 globals)))))
+
+(deftest snapshot-globals-zero-and-unchanged-values
+  (let* ((instance (inst "(module (global (mut i32) (i32.const 0))
+  (global (mut f64) (f64.const -0)) (global (mut i64) (i64.const 42)))"))
+         (globals (module-globals (snapshot-instance instance))))
+    (ok (equal '((:i32.const 0)) (init-form (first globals))))
+    (ok (equal `((:f64.const ,(ash 1 63))) (init-form (second globals))) "-0.0 keeps its sign")
+    (ok (equal '((:i64.const 42)) (init-form (third globals))))))

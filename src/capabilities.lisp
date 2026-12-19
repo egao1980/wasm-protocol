@@ -1,7 +1,7 @@
 (in-package #:wasm-protocol)
 
-;;; Slice 4: engine capabilities and the reserved operations of #2 and #3;
-;;; slice 5 (#19) adds the debugger operations to the rows.
+;;; Slice 4: engine capabilities; slice 5 (#19) adds the debugger operations to
+;;; the rows, slice 6 the snapshot ones.
 
 (defparameter *engine-capabilities*
   '((:fuel "Calls take a fuel bound (:fuel of invoke / call-function, engine-fuel); running out signals wasm-fuel-exhausted")
@@ -11,7 +11,7 @@
     (:interrupt "Stop a running call from another thread; it stops as a trap does" interrupt-call)
     (:redefine "Add or redefine fields of a live instance; running callers see a redefined function"
                redefine-fields)
-    (:snapshot "Save an idle instance as a standard module" snapshot-instance))
+    (:snapshot "Save an idle instance as a standard module" snapshot-instance segment-dropped-p))
   "Engine capabilities: (keyword description . operations).")
 
 (defun known-capabilities ()
@@ -40,13 +40,3 @@
   (unless (engine-capability-p engine capability)
     (error 'wasm-not-supported :operation operation :capability capability))
   nil)
-
-(defmacro define-reserved-operation (name)
-  `(defgeneric ,name (object &rest args)
-     (:documentation ,(format nil "Reserved for #2 / #3 (~(~A~)); the default signals wasm-not-supported." name))
-     (:method (object &rest args)
-       (declare (ignore object args))
-       (error 'wasm-not-supported :operation ',name
-                                  :capability (operation-capability ',name)))))
-
-(define-reserved-operation snapshot-instance)

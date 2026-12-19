@@ -1,5 +1,5 @@
 (defsystem "wasm-protocol"
-  :version "0.5.0"
+  :version "0.6.0"
   :description "WebAssembly modules as Lisp data for cl-stack: module model, WAT text with comments, binary format, validator, engine protocol"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -25,7 +25,8 @@
                (:file "engine")
                (:file "host")
                (:file "capabilities")
-               (:file "debug"))
+               (:file "debug")
+               (:file "snapshot"))
   :in-order-to ((test-op (test-op "wasm-protocol/tests"))))
 
 (defsystem "wasm-protocol/conformance"
@@ -79,7 +80,14 @@
                (:file "debug-frames")
                (:file "debug-redefine")
                (:file "debug-types")
-               (:file "debug-example"))
+               (:file "debug-example")
+               (:file "snapshot-package")
+               (:file "snapshot-surface")
+               (:file "snapshot-globals")
+               (:file "snapshot-memory")
+               (:file "snapshot-tables")
+               (:file "snapshot-module")
+               (:file "snapshot-values"))
   :perform (test-op (o c)
                     (unless (symbol-call :rove :run c)
                       (error "Tests failed: ~A" (component-name c)))))
