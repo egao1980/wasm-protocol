@@ -14,6 +14,7 @@ WebAssembly modules as Common Lisp data, for [cl-stack](https://github.com/egao1
 
 - `read-wat`: a whole module or bare fields; `read-wat-input`: what a REPL sends (fields or instructions, against an existing module); `read-wast`: spec test scripts.
 - `read-wat-input ... :module m :redefine t`: a field may redefine the module's field of the same name and class (it takes the old index); the third value is the `((new . old) ...)` alist for `validate-fields :replaces`.
+- `split-wat-input`: the top-level items of REPL input as `(kind start end)` (`:module`, `:field`, `:instruction`, or `:comment` for comments only), each with its leading comments, so a caller can cut mixed input (fields, then instructions) into runs.
 - Comments (`;;`, `(; ;)`) attach to the node they precede and print back. `$names` stay next to the resolved indices.
 - Errors: `wat-syntax-error` with line and column; restarts `skip-field` and `use-value` (for an unknown identifier).
 - `write-wasm` / `read-wasm`: standard `.wasm` octets, a stream or a file. `$names` go in the standard `name` section, comments in a `cl-stack.comments` custom section other runtimes ignore, so a saved module loads back with both. `module-binary-form` says what a save normalises (section order, implicit types).

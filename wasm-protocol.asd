@@ -1,5 +1,5 @@
 (defsystem "wasm-protocol"
-  :version "0.6.0"
+  :version "0.7.0"
   :description "WebAssembly modules as Lisp data for cl-stack: module model, WAT text with comments, binary format, validator, engine protocol"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -52,6 +52,7 @@
                (:file "printer")
                (:file "errors")
                (:file "input")
+               (:file "split-input")
                (:file "wast")
                (:file "binary")
                (:file "binary-names")

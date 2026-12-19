@@ -1178,3 +1178,59 @@ MODULE is not modified."
              (let ((instrs (parse-instrs c)))
                (resolve old-fields (reverse *refs*) (reverse *type-uses*))
                (values instrs :instructions nil)))))))
+
+(defun line-starts (src)
+  "Character index where each line of SRC starts, as the lexer counts lines
+(CR LF, LF and a lone CR each end one)."
+  (let ((starts (list 0)) (n (length src)) (i 0))
+    (loop while (< i n)
+          do (let ((c (char src i)))
+               (cond ((and (char= c #\Return) (< (1+ i) n) (char= (char src (1+ i)) #\Newline))
+                      (incf i 2) (push i starts))
+                     ((or (char= c #\Return) (char= c #\Newline))
+                      (incf i) (push i starts))
+                     (t (incf i)))))
+    (coerce (nreverse starts) 'simple-vector)))
+
+(defun split-wat-input (source)
+  "Top-level items of SOURCE, a WAT string as a REPL gets it: a list of
+(KIND START END), in order. KIND is :MODULE, :FIELD (a field group, @custom
+included) or :INSTRUCTION (any other top-level token or group). START and END
+are character indexes into SOURCE: an item starts at its first leading comment
+and ends where the next item's leading comments start, blanks trimmed;
+comments after the last item go with it. Input of comments only gives
+((:COMMENT START END)); blank input NIL. Unbalanced parens, unterminated
+strings and block comments signal WAT-SYNTAX-ERROR. Nothing is parsed beyond
+the lexer, so an item may still fail READ-WAT-INPUT."
+  (check-type source string)
+  (let* ((src (coerce source 'simple-string))
+         (starts (line-starts src))
+         (items (lex src))
+         (regions '())
+         (region-start nil))
+    (flet ((offset (tok)
+             (+ (svref starts (1- (tok-line tok))) (1- (tok-col tok))))
+           (trim-end (end)
+             (loop while (and (> end 0)
+                              (member (char src (1- end)) '(#\Space #\Tab #\Newline #\Return)))
+                   do (decf end))
+             end))
+      (dolist (item items)
+        (let ((start (offset (if (grp-p item) (grp-open item) item))))
+          (cond ((comment-tok-p item)
+                 (unless region-start (setf region-start start)))
+                (t
+                 (push (list (cond ((head-p item "module") :module)
+                                   ((field-group-p item) :field)
+                                   (t :instruction))
+                             (or region-start start))
+                       regions)
+                 (setf region-start nil)))))
+      (let ((result '())
+            (end (trim-end (length src))))
+        (cond ((and (null regions) region-start)
+               (list (list :comment region-start end)))
+              (t
+               (dolist (r regions result)
+                 (push (list (first r) (second r) end) result)
+                 (setf end (trim-end (second r))))))))))
