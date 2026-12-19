@@ -325,8 +325,7 @@ signature, see ADD-SIMD-OP) and, for memory instructions, the natural alignment
       (dolist (sign '("s" "u"))
         (add-op (format nil "~(~A~).convert_~(~A~)_~A" to from sign) :none 1 1 nil
                 `((,from) (,to))))))
-  progn
-    (loop for (nil name class align) in *simd-ops*
+  (loop for (nil name class align) in *simd-ops*
           do (add-simd-op name class align))
     (hash-table-count *ops-by-name*))
 
