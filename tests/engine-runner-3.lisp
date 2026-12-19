@@ -26,9 +26,10 @@
   (ok (equal '(125 145 165 184 203 223 242 261 279 297)
              (mapcar #'car (spec-superseded-commands (fixture-2 "binary.wast")))))
   (ok (equal '(217 225) (mapcar #'car (spec-superseded-commands (fixture-2 "binary-leb128.wast")))))
+  (ok (equal '(28 32 36) (mapcar #'car (spec-superseded-commands (fixture-2 "table.wast")))))
   (ok (equal '(891 910 929 948 967) (mapcar #'car (spec-superseded-commands (fixture-2 "align.wast")))))
   (ok (null (spec-superseded-commands (fixture-2 "i32.wast"))))
-  (ok (= 22 (loop for f in (spec-fixture-files) sum (length (spec-superseded-commands f)))))
+  (ok (= 25 (loop for f in (spec-fixture-files) sum (length (spec-superseded-commands f)))))
   (ok (null (spec-superseded-commands (first (spec-fixture-files :suite :wg-3.0))))
       "3.0 files supersede nothing"))
 

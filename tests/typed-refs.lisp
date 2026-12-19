@@ -44,7 +44,7 @@
   (let ((ops (ops (func-body (second (module-funcs (m *refs-wat*)))))))
     (dolist (op '(:ref.as_non_null :block :ref.null :call_ref))
       (ok (member op ops) (format nil "~(~A~)" op))))
-  (let ((call-ref (first-insn *refs-wat* :call_ref)))
+  (let ((call-ref (find-op :call_ref (func-body (second (module-funcs (m *refs-wat*)))))))
     (ok (equal "t" (idx-name (first (instruction-args call-ref)))) "call_ref args (type-idx)"))
   (ok (find-op :return_call_ref (func-body (third (module-funcs (m *refs-wat*)))))))
 

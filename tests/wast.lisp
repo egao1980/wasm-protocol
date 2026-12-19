@@ -156,7 +156,8 @@
   (let ((total 0))
     (dolist (path (fixture-files))
       (let ((missed (handler-case
-                        (loop for c in (malformed-quotes path)
+                        (loop for c in (remove-if (lambda (c) (superseded-p path (wast-command-line c)))
+                                                  (malformed-quotes path))
                               do (incf total)
                               unless (syntax-error-of (read-wat (wast-command-module-source c)))
                                 collect (wast-command-line c))
