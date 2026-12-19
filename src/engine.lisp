@@ -214,10 +214,11 @@ calls ENGINE-INSTANTIATE."
     (function-extern function)
     (t (access-error instance "not a function: ~S" function))))
 
-(defun invoke (instance function args &key fuel max-depth)
+(defun invoke (instance function args &key fuel max-depth step)
   "Call FUNCTION (an export name, a function index or a function-extern) of
 INSTANCE with ARGS, Lisp values converted against its params. FUEL and MAX-DEPTH
 bound this call (NIL: the engine's). Returns a list of values."
+  (when step (error "not implemented: invoke :step")) ; Contract stub: to implement (#19).
   (let ((f (invocable instance function)))
     (when fuel
       (require-capability (instance-engine instance) :fuel 'invoke))

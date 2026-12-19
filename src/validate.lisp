@@ -202,12 +202,13 @@ A handler that invokes SKIP-FIELD goes on with the next field."
     (check-fields (make-context fields module) fields :module)
     module))
 
-(defun type-instructions (instructions &key module (results nil results-p))
+(defun type-instructions (instructions &key module (results nil results-p) locals)
   "Type the instruction list INSTRUCTIONS as the body of a function with no
 params and no locals, against MODULE (NIL: an empty module).
 Values: the results (RESULTS when given), the params the sequence takes from an
 empty stack (deepest first), and whether its end is unreachable. Without
 RESULTS, a branch to the outermost label or a return is an error."
+  (declare (ignore locals))               ; Contract stub: to implement (#19).
   (let ((ctx (make-context (and module (module-fields module)) module))
         (end (if results-p results :unknown)))
     (setf (vctx-inferring ctx) t

@@ -4,11 +4,12 @@
 
 (defparameter *reserved*
   '((call-frames :live-frames)
-    (step-call :step)
+    (step-call :step ())
     (interrupt-call :interrupt)
-    (redefine-fields :redefine)
+    (redefine-fields :redefine "")
     (snapshot-instance :snapshot))
-  "(operation capability) of every reserved operation.")
+  "(operation capability . more-arguments) of every reserved operation; slice 5
+gave step-call and redefine-fields their lambda lists.")
 
 (deftest capability-table
   (ok (equal '(:fuel :live-frames :step :interrupt :redefine :snapshot) (known-capabilities))
@@ -43,7 +44,7 @@
 (deftest reserved-operations-not-supported
   (let ((instance (inst "(module)")))
     (dolist (row *reserved*)
-      (let ((c (condition-of (lambda () (funcall (first row) instance)))))
+      (let ((c (condition-of (lambda () (apply (first row) instance (cddr row))))))
         (ok (typep c 'wasm-not-supported) (format nil "~(~A~) signals wasm-not-supported" (first row)))
         (ok (and (typep c 'wasm-not-supported)
                  (eq (first row) (wasm-not-supported-operation c))

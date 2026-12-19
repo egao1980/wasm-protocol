@@ -49,8 +49,4 @@
        (error 'wasm-not-supported :operation ',name
                                   :capability (operation-capability ',name)))))
 
-(define-reserved-operation call-frames)
-(define-reserved-operation step-call)
-(define-reserved-operation interrupt-call)
-(define-reserved-operation redefine-fields)
 (define-reserved-operation snapshot-instance)

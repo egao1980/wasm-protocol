@@ -1139,7 +1139,7 @@ wasm-module: one (module ...) or bare module fields."
   (let ((*def-pos* (make-hash-table :test 'eq)))
     (parse-module-items (lex (source-string source)))))
 
-(defun read-wat-input (source &key module redefine)
+(defun read-wat-input (source &key module redefine func)
   "Read SOURCE as a module, module fields or instructions.
 Values: the object, its kind (:module, :fields or :instructions) and, for
 fields, the redefinitions. Ids in fields and instructions resolve against
@@ -1155,6 +1155,7 @@ in input order, NEW the field read and OLD MODULE's field, ready for
 VALIDATE-FIELDS :REPLACES; it is NIL when nothing is redefined, without
 REDEFINE or MODULE, and for :module and :instructions input. MODULE is not
 modified."
+  (declare (ignore func))                 ; Contract stub: to implement (#19).
   (let* ((items (lex (source-string source)))
          (*def-pos* (make-hash-table :test 'eq))
          (*pending* '())

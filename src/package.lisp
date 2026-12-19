@@ -176,6 +176,58 @@
    #:step-call
    #:interrupt-call
    #:redefine-fields
-   #:snapshot-instance))
+   #:snapshot-instance
+   ;; debugger (slice 5, #19): running calls
+   #:wasm-call
+   #:call-engine
+   #:call-fuel
+   #:call-max-depth
+   #:call-depth
+   #:*current-call*
+   #:engine-calls
+   ;; frames
+   #:wasm-frame
+   #:frame-call
+   #:frame-instance
+   #:frame-function
+   #:frame-func
+   #:frame-instruction
+   #:frame-path
+   #:frame-locals
+   #:frame-local
+   #:frame-local-names
+   #:frame-local-types
+   #:frame-operands
+   #:frame-entry-p
+   #:frame-live-p
+   #:frame-description
+   #:eval-in-frame
+   #:engine-eval-in-frame
+   ;; restarts
+   #:retry-instruction
+   #:restart-frame
+   #:return-from-frame
+   #:step-into
+   #:step-over
+   #:step-out
+   ;; stops
+   #:wasm-stop
+   #:wasm-stop-call
+   #:wasm-interrupted
+   #:wasm-break
+   #:wasm-stepped
+   #:wasm-breakpoint-reached
+   #:wasm-break-breakpoint
+   ;; stepping and breakpoints
+   #:wasm-breakpoint
+   #:breakpoint-function
+   #:breakpoint-instruction
+   #:add-breakpoint
+   #:remove-breakpoint
+   #:engine-breakpoints
+   ;; redefinition
+   #:engine-redefine-fields
+   ;; type index space (#18)
+   #:module-type-space))
 
 (in-package #:wasm-protocol)
