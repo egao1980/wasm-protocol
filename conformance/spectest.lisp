@@ -87,7 +87,13 @@ subdirectories.")
           #'string< :key (lambda (path) (enough-namestring path root)))))
 
 (defparameter *superseded-commands*
-  '(("memory.wast"
+  '(("align.wast"
+     (891 . "alignment bits up to 63 are well-formed in WebAssembly 3.0 (invalid instead)")
+     (910 . "alignment bits up to 63 are well-formed in WebAssembly 3.0 (invalid instead)")
+     (929 . "alignment bits up to 63 are well-formed in WebAssembly 3.0 (invalid instead)")
+     (948 . "memarg bit 6 means a memory index follows in WebAssembly 3.0")
+     (967 . "memarg bit 6 means a memory index follows in WebAssembly 3.0"))
+    ("memory.wast"
      (10 . "multiple memories are valid in WebAssembly 3.0")
      (11 . "multiple memories are valid in WebAssembly 3.0"))
     ("imports.wast"
@@ -95,10 +101,12 @@ subdirectories.")
      (491 . "multiple memories are valid in WebAssembly 3.0")
      (495 . "multiple memories are valid in WebAssembly 3.0"))
     ("binary.wast"
+     (125 . "the reserved byte is a memory index in WebAssembly 3.0 (unknown memory: invalid)")
      (145 . "the zero byte expected is a memory index in WebAssembly 3.0")
      (165 . "the zero byte expected is a memory index in WebAssembly 3.0")
      (184 . "the zero byte expected is a memory index in WebAssembly 3.0")
      (203 . "the zero byte expected is a memory index in WebAssembly 3.0")
+     (223 . "the reserved byte is a memory index in WebAssembly 3.0 (unknown memory: invalid)")
      (242 . "the zero byte expected is a memory index in WebAssembly 3.0")
      (261 . "the zero byte expected is a memory index in WebAssembly 3.0")
      (279 . "the zero byte expected is a memory index in WebAssembly 3.0")

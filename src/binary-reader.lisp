@@ -123,32 +123,19 @@ are too large."
              (type-use-for index))))))
 
 (defun in-memory-size-idx (cur)
-  "The memory index of memory.size / memory.grow / memory.fill. A non-zero index
-past the module's memories is malformed here, as the 2.0 suite has the old
-reserved byte (binary.wast 125, 223); 3.0 makes it invalid (\"unknown memory\").
-Index 0 without a memory is left to the validator."
-  (let* ((start (bin-cur-pos cur))
-         (x (in-u32 cur))
-         (count (+ (count :memory (rs-imports *rs*) :key #'import-kind)
-                   (length (rs-memories *rs*)))))
-    (when (and (plusp x) (>= x count))
-      (binary-error cur start "unknown memory ~D" x))
-    (new-idx x :memory)))
+  "The memory index of memory.size / memory.grow / memory.fill; the validator
+checks it."
+  (new-idx (in-u32 cur) :memory))
 
 (defun in-memarg (cur)
   "Flags (bit 6: a memory index follows; low bits: log2 alignment), the memory
-index, then a u64 offset. Bit 6 with memory index 0 is not canonical and stays
-malformed, as the 2.0 suite has it."
+index, then a u64 offset."
   (let* ((start (bin-cur-pos cur))
          (flags (in-u32 cur))
          (align (ldb (byte 6 0) flags)))
-    (when (or (>= flags #x80) (>= align 32))
+    (when (>= flags #x80)
       (binary-error cur start "malformed memop flags"))
-    (let ((memory (if (logbitp 6 flags)
-                      (let ((x (in-u32 cur)))
-                        (when (zerop x) (binary-error cur start "malformed memop flags"))
-                        x)
-                      0)))
+    (let ((memory (if (logbitp 6 flags) (in-u32 cur) 0)))
       (make-instance 'memarg :offset (in-u64 cur) :align (ash 1 align)
                              :memory (new-idx memory :memory)))))
 
