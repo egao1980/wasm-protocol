@@ -8,8 +8,9 @@ Path:       test/core/ (same relative paths)
 License:    Apache-2.0, see LICENSE in this directory (copied from test/LICENSE
             at the same commit). Files are unmodified.
 
-Files arrive one feature slice at a time (wasm-protocol#4); only files whose
-features are implemented are here. Every file here must pass.
+All of test/core/ is here (258 .wast files; simd/meta/ holds generator scripts
+and is left out). The files came one feature slice at a time (wasm-protocol#4).
+Every file here must pass.
 
 Slice 1 (#30, multiple memories, 64-bit memories and tables):
   multi-memory/*.wast (41), memory64/*.wast (25)
@@ -33,3 +34,7 @@ Slice 5 (#34, SIMD):
 Slice 6 (#35, garbage collection):
   gc/*.wast (17), type-canon.wast, type-equivalence.wast, type-rec.wast,
   exceptions/tag.wast, ref_null.wast
+
+Rest (#44, extended constants, annotations, quoted identifiers, u64 limits):
+  every other file: the top-level files that share 2.0 names (3.0 versions),
+  annotations.wast, id.wast, bulk-memory/*.wast except table-sub (83 files)

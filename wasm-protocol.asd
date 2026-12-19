@@ -71,6 +71,7 @@
                (:file "gc")
                (:file "type-identity")
                (:file "spec-3")
+               (:file "wasm3-core")
                (:file "redefine")
                (:file "engine-package")
                (:file "test-engine")

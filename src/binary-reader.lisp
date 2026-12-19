@@ -1,6 +1,6 @@
 (in-package #:wasm-protocol)
 
-;;; READ-WASM: a strict WebAssembly 2.0 binary reader. Names from the name
+;;; READ-WASM: a strict WebAssembly 3.0 binary reader. Names from the name
 ;;; section and comments from the cl-stack.comments section are applied; other
 ;;; custom sections stay custom-section fields with their placement.
 
@@ -86,24 +86,17 @@ a type index."
            (make-instance 'ref-type :nullable (= byte #x63) :heap-type (in-heap-type cur)))
           (t (binary-error cur start "malformed reference type")))))
 
-(defun in-limits (cur &key (i32-range-check t))
-  "Limits: a flag of *LIMITS-FLAGS*, then u64 bounds. With I32-RANGE-CHECK,
-i32 bounds above 2^32-1 are too large; tables pass NIL and leave the range
-to the validator."
+(defun in-limits (cur)
+  "Limits: a flag of *LIMITS-FLAGS*, then u64 bounds for either address type
+(WebAssembly 3.0); the validator checks the range (\"memory size\", \"table size\")."
   (let* ((start (bin-cur-pos cur))
          (row (rest (assoc (in-u8 cur) *limits-flags*))))
     (unless row (binary-error cur start "malformed limits flags"))
     (destructuring-bind (address-type has-max) row
-      (flet ((bound ()
-               (let* ((at (bin-cur-pos cur))
-                      (n (in-u64 cur)))
-                 (when (and i32-range-check (eq address-type :i32) (> n #xFFFFFFFF))
-                   (binary-error cur at "integer too large"))
-                 n)))
-        (let* ((minimum (bound))
-               (maximum (and has-max (bound))))
-          (make-instance 'limits :minimum minimum :maximum maximum
-                                 :address-type address-type))))))
+      (let* ((minimum (in-u64 cur))
+             (maximum (and has-max (in-u64 cur))))
+        (make-instance 'limits :minimum minimum :maximum maximum
+                               :address-type address-type)))))
 
 (defun in-mutability (cur)
   (let* ((start (bin-cur-pos cur))
@@ -373,7 +366,7 @@ Every type-def is added to the flat type space."
     (let ((desc (ecase kind
                   (:func (make-instance 'func :type-use (type-use-for (in-u32 cur))))
                   (:table (let ((ref-type (in-ref-type cur)))
-                            (make-instance 'table :ref-type ref-type :limits (in-limits cur :i32-range-check nil))))
+                            (make-instance 'table :ref-type ref-type :limits (in-limits cur))))
                   (:memory (make-instance 'memory :limits (in-limits cur)))
                   (:global (let ((type (in-val-type cur)))
                              (make-instance 'global :val-type type
@@ -400,7 +393,7 @@ Every type-def is added to the flat type space."
       ((3 7) (setf mode :declarative)))
     (if (< flags 4)
         (progn (unless (= flags 0) (in-elem-kind cur))
-               (setf ref-type (make-val-type :funcref)
+               (setf ref-type (ref-func-type)        ; elemkind 0x00 is (ref func) in 3.0
                      items (in-vec cur (lambda () (ref-func-item cur)))))
         (setf ref-type (if (= flags 4) (make-val-type :funcref) (in-ref-type cur))
               items (in-vec cur (lambda () (in-expr cur)))))
@@ -457,7 +450,7 @@ expr (a table with an init expression)."
       (let ((at (bin-cur-pos cur)))
         (unless (zerop (in-u8 cur)) (binary-error cur at "malformed table"))))
     (let* ((ref-type (in-ref-type cur))
-           (limits (in-limits cur :i32-range-check nil)))
+           (limits (in-limits cur)))
       (make-instance 'table :ref-type ref-type :limits limits
                             :init (and init-p (in-expr cur))))))
 
@@ -805,7 +798,7 @@ expr (a table with an init expression)."
 
 (defun read-wasm (source &key (names t) (comments t))
   "Read SOURCE (an octet vector, a binary input stream read to its end, or a
-pathname) as a WebAssembly 2.0 binary module. NAMES applies the name section,
+pathname) as a WebAssembly (3.0) binary module. NAMES applies the name section,
 COMMENTS the cl-stack.comments section; otherwise they stay custom-section fields."
   (let* ((octets (source-octets source))
          (cur (make-bin-cur octets 0 (length octets)))
