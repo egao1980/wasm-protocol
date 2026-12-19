@@ -117,7 +117,9 @@ subdirectories.")
     ("table.wast"
      (27 . "a table size past 2^32-1 reads in WebAssembly 3.0 (invalid: table size)")
      (31 . "a table size past 2^32-1 reads in WebAssembly 3.0 (invalid: table size)")
-     (35 . "a table size past 2^32-1 reads in WebAssembly 3.0 (invalid: table size)")))
+     (35 . "a table size past 2^32-1 reads in WebAssembly 3.0 (invalid: table size)"))
+    ("address.wast"
+     (213 . "a memarg offset past 2^32-1 reads in WebAssembly 3.0 (invalid: offset out of range)")))
   "wg-2.0 file name -> ((line . reason) ...), in script order: the commands
 WebAssembly 3.0 makes valid or well-formed.")
 

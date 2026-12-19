@@ -653,13 +653,11 @@ number followed by another number or by offset= / align=."
 (defun parse-memarg (c info &optional (memory-p t))
   (let ((memory (or (and memory-p (opt-idx c :memory)) (make-idx 0)))
         (offset 0)
-        (wide nil)
         (align (op-info-align info)))
     (multiple-value-bind (text tok) (prefixed-kw c "offset=")
       (when text
         (setf offset (or (parse-u64-text text)
-                         (syntax-error-at tok "malformed offset ~A" text)))
-        (when (> offset #xFFFFFFFF) (setf wide tok))))
+                         (syntax-error-at tok "malformed offset ~A" text)))))
     (multiple-value-bind (text tok) (prefixed-kw c "align=")
       (when text
         (let ((a (parse-u32-text text)))
@@ -667,11 +665,6 @@ number followed by another number or by offset= / align=."
             (syntax-error-at tok "alignment must be a power of two: ~A" text))
           (setf align a))))
     (let ((memarg (make-instance 'memarg :offset offset :align align :memory memory)))
-      (when (and wide (not (simd-op-p info)))
-        ;; wg-2.0 address.wast: a scalar load or store offset past 2^32-1 of an i32
-        ;; memory is malformed; wg-3.0 simd_address.wast reads it and leaves it to
-        ;; the validator (offset out of range).
-        (push (cons memarg wide) *wide-offsets*))
       memarg)))
 
 (defun second-item (c)
