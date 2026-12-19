@@ -10,17 +10,27 @@
     ("assert_uninstantiable" . :assert-uninstantiable)))
 
 (defun parse-wast-module (group)
-  "Values: module (or NIL), form, source octets and $id of the (module ...) GROUP."
-  (let* ((c (enter group))
-         (id (opt-id c))
-         (next (cpeek c)))
-    (cond ((or (kw-p next "binary") (kw-p next "quote"))
-           (cnext c)
-           (let ((octets (parse-strings c)))
-             (expect-end c)
-             (values nil (if (string= (tok-text next) "binary") :binary :quote)
-                     octets (id-name id))))
-          (t (values (parse-module-group group '()) :text nil (id-name id))))))
+  "Values: module (or NIL), form, source octets and $id of the (module ...) GROUP,
+then its variant (NIL, :definition or :instance) and, for (module instance $I $M),
+the $M name. A definition reads as a module; an instance has no module."
+  (let* ((*pending* '())
+         (c (enter group))
+         (variant (cond ((kw-p (cpeek c) "definition") (cnext c) :definition)
+                        ((kw-p (cpeek c) "instance") (cnext c) :instance))))
+    (if (eq variant :instance)
+        (let* ((instance (opt-id c))
+               (definition (opt-id c)))
+          (expect-end c)
+          (values nil nil nil (id-name instance) :instance (id-name definition)))
+        (let* ((id (opt-id c))
+               (next (cpeek c)))
+          (cond ((or (kw-p next "binary") (kw-p next "quote"))
+                 (cnext c)
+                 (let ((octets (parse-strings c)))
+                   (expect-end c)
+                   (values nil (if (string= (tok-text next) "binary") :binary :quote)
+                           octets (id-name id) variant)))
+                (t (values (parse-module-body c id '()) :text nil (id-name id) variant)))))))
 
 (defun parse-action (group)
   (let* ((c (group-cursor group))
@@ -36,7 +46,7 @@
     (make-instance 'wast-action :kind kind :module (id-name id) :name name :args args)))
 
 (defun parse-wast-instrs (c)
-  (let ((*wast* t) (*refs* '()) (*type-uses* '()) (*labels* '()) (*func* nil))
+  (let ((*wast* t) (*refs* '()) (*type-uses* '()) (*wide-offsets* '()) (*labels* '()) (*func* nil))
     (let ((instrs (parse-instrs c)))
       (when *refs*
         (syntax-error-at (ref-where (first *refs*)) "unexpected identifier in a .wast value"))
@@ -58,21 +68,29 @@
     (unless kind
       (syntax-error-at (or head group) "unknown command ~A" (item-text head)))
     (flet ((set-slot (slot value) (setf (slot-value command slot) value))
-           (module-from (g)
+           (module-from (g &optional command-p)
              (unless (head-p g "module")
                (syntax-error-at g "unexpected token ~A: expected (module ...)"
                                 (item-text (group-head g))))
-             (multiple-value-bind (module form source name) (parse-wast-module g)
+             (multiple-value-bind (module form source name variant definition)
+                 (parse-wast-module g)
+               (when (and (eq variant :instance) (not command-p))
+                 (syntax-error-at g "unexpected token instance: expected a module"))
                (setf (slot-value command 'module) module
                      (slot-value command 'module-form) form
                      (slot-value command 'module-source) source
-                     (slot-value command 'module-name) name)))
+                     (slot-value command 'module-name) name)
+               (when command-p
+                 (case variant
+                   (:definition (setf (slot-value command 'kind) :module-definition))
+                   (:instance (setf (slot-value command 'kind) :module-instance
+                                    (slot-value command 'name) definition))))))
            (action-from (g)
              (let ((action (parse-action g)))
                (setf (slot-value command 'action) action
                      (slot-value command 'module-name) (wast-action-module action)))))
       (ecase kind
-        (:module (module-from group))
+        (:module (module-from group t))
         (:register
          (set-slot 'name (expect-name c))
          (set-slot 'module-name (id-name (opt-id c))))

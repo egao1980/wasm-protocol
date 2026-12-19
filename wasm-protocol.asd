@@ -1,5 +1,5 @@
 (defsystem "wasm-protocol"
-  :version "0.7.0"
+  :version "0.8.0"
   :description "WebAssembly modules as Lisp data for cl-stack: module model, WAT text with comments, binary format, validator, engine protocol"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -61,6 +61,8 @@
                (:file "binary-spec")
                (:file "validate")
                (:file "validate-spec")
+               (:file "memory64")
+               (:file "spec-3")
                (:file "redefine")
                (:file "engine-package")
                (:file "test-engine")
@@ -74,6 +76,7 @@
                (:file "engine-spectest")
                (:file "engine-runner")
                (:file "engine-runner-spec")
+               (:file "engine-runner-3")
                (:file "debug-package")
                (:file "debug-stub-engine")
                (:file "debug-surface")
@@ -88,7 +91,8 @@
                (:file "snapshot-memory")
                (:file "snapshot-tables")
                (:file "snapshot-module")
-               (:file "snapshot-values"))
+               (:file "snapshot-values")
+               (:file "snapshot-memory64"))
   :perform (test-op (o c)
                     (unless (symbol-call :rove :run c)
                       (error "Tests failed: ~A" (component-name c)))))

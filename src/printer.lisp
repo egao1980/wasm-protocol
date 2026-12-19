@@ -79,7 +79,8 @@
                (results-text (type-use-results use))))
 
 (defun limits-text (limits)
-  (format nil "~D~@[ ~D~]" (limits-min limits) (limits-max limits)))
+  (format nil "~:[~;i64 ~]~D~@[ ~D~]" (eq (limits-address-type limits) :i64)
+          (limits-min limits) (limits-max limits)))
 
 (defun global-type-text (global)
   (if (global-mutable global)
@@ -91,8 +92,14 @@
 
 ;;; Instructions
 
+(defun memory-idx-text (idx)
+  "Text of a memory IDX, or NIL for memory 0 written without a name (omitted)."
+  (and idx (or (idx-name idx) (not (eql 0 (idx-value idx))))
+       (idx-text idx)))
+
 (defun memarg-text (memarg info)
-  (format nil "~:[ offset=~D~;~*~]~:[ align=~D~;~*~]"
+  (format nil "~@[ ~A~]~:[ offset=~D~;~*~]~:[ align=~D~;~*~]"
+          (memory-idx-text (memarg-memory memarg))
           (zerop (memarg-offset memarg)) (memarg-offset memarg)
           (eql (memarg-align memarg) (and info (op-info-align info))) (memarg-align memarg)))
 
@@ -117,8 +124,11 @@
         (:select (when args
                    (format s " (result~{ ~A~})" (mapcar #'vt-text (first args)))))
         (:heap-type (format s " ~(~A~)" (first args)))
-        ((:memory :memory-copy) nil)
-        (:memory-init (format s " ~A" (idx-text (second args))))
+        (:memory (format s "~@[ ~A~]" (memory-idx-text (first args))))
+        (:memory-copy (when (or (memory-idx-text (first args)) (memory-idx-text (second args)))
+                        (format s " ~A ~A" (idx-text (first args)) (idx-text (second args)))))
+        (:memory-init (format s "~@[ ~A~] ~A" (memory-idx-text (first args))
+                              (idx-text (second args))))
         (t (dolist (arg args)
              (when (typep arg 'idx) (format s " ~A" (idx-text arg)))))))))
 

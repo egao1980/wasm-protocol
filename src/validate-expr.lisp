@@ -331,12 +331,28 @@ op table (ops.lisp).")
   (dolist (op (if (listp ops) ops (list ops)))
     (setf (gethash op *instruction-checkers*) function)))
 
-(defun row-types (designators addr)
-  (mapcar (lambda (d) (if (eq d :addr) addr (designator-type d))) designators))
+(defun copy-length-type (dst src)
+  "The length type of a copy between address types DST and SRC: i64 only when
+both are i64."
+  (if (and (eq dst (designator-type :i64)) (eq src (designator-type :i64)))
+      dst
+      (designator-type :i32)))
+
+(defun row-types (designators addr &optional (src addr))
+  "Types of row DESIGNATORS: :addr is ADDR, :src-addr SRC, :copy-length the
+length type of a copy from SRC to ADDR."
+  (mapcar (lambda (d)
+            (case d
+              (:addr addr)
+              (:src-addr src)
+              (:copy-length (copy-length-type addr src))
+              (t (designator-type d))))
+          designators))
 
 (defun check-row-immediates (ctx insn info)
   "Look up the immediates of an instruction typed by its row, by immediate kind.
-Value: the address type of its memory, or NIL."
+Values: the address type of its (destination) memory, or NIL, and that of its
+source memory."
   (let ((args (instruction-args insn)))
     (flet ((memory-addr (idx)
              (address-type (memory-limits (ctx-ref ctx :memory idx insn)))))
@@ -346,9 +362,13 @@ Value: the address type of its memory, or NIL."
                 (addr (memory-addr (memarg-memory memarg))))
            (when (> (memarg-align memarg) (op-info-align info))
              (invalid ctx "alignment must not be larger than natural" insn))
+           (when (and (eq addr (designator-type :i32))
+                      (> (memarg-offset memarg) #xFFFFFFFF))
+             (invalid ctx "offset out of range" insn))
            addr))
         (:memory (memory-addr (first args)))
-        (:memory-copy (prog1 (memory-addr (first args)) (memory-addr (second args))))
+        (:memory-copy (let ((dst (memory-addr (first args))))
+                        (values dst (memory-addr (second args)))))
         (:memory-init (prog1 (memory-addr (first args)) (ctx-ref ctx :data (second args) insn)))
         (:data (ctx-ref ctx :data (first args) insn) nil)
         (t nil)))))
@@ -358,9 +378,10 @@ Value: the address type of its memory, or NIL."
          (info (op-info-of op))
          (sig (and info (op-info-sig info))))
     (if sig
-        (let ((addr (check-row-immediates ctx insn info)))
-          (pop-operands ctx (row-types (first sig) addr) insn)
-          (push-types ctx (row-types (second sig) addr)))
+        (multiple-value-bind (addr src) (check-row-immediates ctx insn info)
+          (let ((src (or src addr)))
+            (pop-operands ctx (row-types (first sig) addr src) insn)
+            (push-types ctx (row-types (second sig) addr src))))
         (let ((checker (gethash op *instruction-checkers*)))
           (if checker
               (funcall checker ctx insn)
@@ -571,7 +592,7 @@ Value: the address type of its memory, or NIL."
                    (unless (val-type-matches-p src-ref dst-ref (vctx-module ctx))
                      (invalid ctx "type mismatch" insn :expected (list dst-ref)
                                                        :actual (list src-ref)))
-                   (pop-operands ctx (list dst-addr src-addr dst-addr) insn)))))
+                   (pop-operands ctx (list dst-addr src-addr (copy-length-type dst-addr src-addr)) insn)))))
 
 (set-checker :table.init
              (lambda (ctx insn)

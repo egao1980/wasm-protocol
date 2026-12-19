@@ -8,7 +8,8 @@ The encoder is the `wat` crate (the one `wasm-tools parse` uses), reached
 through wasmtime-py's `wat2wasm`. Writes:
 
 - binary/<name>.wasm for every binary/<name>.wat (each must also validate);
-- reference/<name>.txt for every spec/<name>.wast with modules: one row per
+- reference/<name>.txt for every spec/<name>.wast with modules, and
+  reference-3.0/<path>.txt for every spec-3.0/<path>.wast (wg-3.0, by slice): one row per
   text module and per quote module outside assert_malformed, keyed by the line
   of the command's opening parenthesis (what read-wast reports as
   wast-command-line): `<line> <hex>`, or `<line> refused <message>` when the
@@ -24,7 +25,7 @@ VERSION = "wasmtime 51.0.0"
 COMMANDS = {"assert_invalid", "assert_malformed", "assert_trap",
             "assert_unlinkable", "assert_uninstantiable", "assert_exhaustion",
             "assert_return"}
-FIELDS = {"type", "import", "func", "table", "memory", "global", "export",
+FIELDS = {"type", "rec", "tag", "import", "func", "table", "memory", "global", "export",
           "start", "elem", "data"}
 
 
@@ -134,6 +135,11 @@ def module_text(src, command):
     else:
         return None
     rest = module.children[1:]
+    definition = rest and rest[0].kind == "atom" and rest[0].text == "definition"
+    if definition:  # 3.0 script syntax: (module definition $id? ...) is not instantiated
+        rest = rest[1:]
+    if rest and rest[0].kind == "atom" and rest[0].text == "instance":
+        return None  # (module instance $i $m): no module text
     if rest and rest[0].kind == "atom" and rest[0].text.startswith("$"):
         rest = rest[1:]
     if rest and rest[0].kind == "atom" and rest[0].text == "binary":
@@ -142,6 +148,8 @@ def module_text(src, command):
         if name == "assert_malformed":
             return None
         return "quote", b"".join(string_bytes(s.text) for s in rest[1:])
+    if definition:
+        return "text", "(module " + " ".join(src[n.start:n.end] for n in rest) + ")"
     return "text", src[module.start:module.end]
 
 
@@ -152,14 +160,21 @@ def encode(text):
         return None, " ".join(str(e).split())[:200]
 
 
-def spec():
-    spec_dir = os.path.join(HERE, "spec")
-    out_dir = os.path.join(HERE, "reference")
-    os.makedirs(out_dir, exist_ok=True)
+def wast_files(spec_dir):
+    """Paths of the .wast files under SPEC_DIR, relative to it, sorted."""
+    found = []
+    for base, _dirs, files in os.walk(spec_dir):
+        for name in files:
+            if name.endswith(".wast"):
+                found.append(os.path.relpath(os.path.join(base, name), spec_dir))
+    return sorted(found)
+
+
+def spec(spec_name="spec", out_name="reference"):
+    spec_dir = os.path.join(HERE, spec_name)
+    out_dir = os.path.join(HERE, out_name)
     total = refused = 0
-    for name in sorted(os.listdir(spec_dir)):
-        if not name.endswith(".wast"):
-            continue
+    for name in wast_files(spec_dir):
         with open(os.path.join(spec_dir, name), encoding="utf-8") as f:
             src = f.read()
         rows = []
@@ -191,10 +206,12 @@ def spec():
             else:
                 rows.append(f"{command.line} {hexed}")
         if rows:
-            with open(os.path.join(out_dir, name[:-5] + ".txt"), "w") as f:
-                f.write(f"# {VERSION} wat2wasm of spec/{name}: <line> <hex> | <line> refused <why>\n")
+            out = os.path.join(out_dir, name[:-5] + ".txt")
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            with open(out, "w") as f:
+                f.write(f"# {VERSION} wat2wasm of {spec_name}/{name}: <line> <hex> | <line> refused <why>\n")
                 f.write("\n".join(rows) + "\n")
-    print(f"spec: {total} modules, {refused} refused")
+    print(f"{spec_name}: {total} modules, {refused} refused")
 
 
 def curated():
@@ -217,4 +234,5 @@ def curated():
 if __name__ == "__main__":
     curated()
     spec()
+    spec("spec-3.0", "reference-3.0")
     sys.exit(0)

@@ -13,6 +13,10 @@
 (defvar *def-pos* nil "Definition node -> its id token, for duplicate-id errors.")
 (defvar *wast* nil "True while reading .wast actions and results.")
 
+(defvar *wide-offsets* '()
+  "(memarg . token) of memargs read with an offset above 2^32-1, newest first:
+malformed when their memory turns out to be an i32 memory.")
+
 (defstruct ref idx space name where func target)
 (defstruct tu-entry use written where)
 (defstruct mctx (defined nil) (start nil))
@@ -206,6 +210,13 @@
     (or (parse-u32-text (tok-text item))
         (syntax-error-at item "i32 constant out of range: ~A" (tok-text item)))))
 
+(defun parse-u64 (c)
+  (let ((item (cnext c)))
+    (unless (and (tok-p item) (eq (tok-kind item) :num))
+      (syntax-error-at (or item (cur-end c)) "expected a number, got ~A" (item-text item)))
+    (or (parse-u64-text (tok-text item))
+        (syntax-error-at item "i64 constant out of range: ~A" (tok-text item)))))
+
 ;;; Types
 
 (defun parse-val-type (c &optional (table *val-types*))
@@ -265,11 +276,21 @@
                          do (push (cons nil (parse-val-type gc)) locals)))))
     (nreverse locals)))
 
-(defun parse-limits (c)
-  (let* ((minimum (parse-u32 c))
-         (maximum (when (and (tok-p (cpeek c)) (eq (tok-kind (cpeek c)) :num))
-                    (parse-u32 c))))
-    (make-instance 'limits :minimum minimum :maximum maximum)))
+(defun opt-address-type (c)
+  "The address type written after a memory or table id (i64 or i32), :i32 when none."
+  (let ((item (cpeek c)))
+    (cond ((kw-p item "i64") (cnext c) :i64)
+          ((kw-p item "i32") (cnext c) :i32)
+          (t :i32))))
+
+(defun parse-limits (c &optional (address-type :i32))
+  "Limits with ADDRESS-TYPE: u32 bounds for :i32, u64 for :i64."
+  (flet ((bound () (if (eq address-type :i64) (parse-u64 c) (parse-u32 c))))
+    (let* ((minimum (bound))
+           (maximum (when (and (tok-p (cpeek c)) (eq (tok-kind (cpeek c)) :num))
+                      (bound))))
+      (make-instance 'limits :minimum minimum :maximum maximum
+                             :address-type address-type))))
 
 (defun parse-global-type (c)
   (if (head-p (cpeek c) "mut")
@@ -493,19 +514,24 @@ Values: the instructions and the stop token (NIL when C ran out)."
       (values (subseq (tok-text item) (length prefix)) item))))
 
 (defun parse-memarg (c info)
-  (let ((offset 0)
+  (let ((memory (or (opt-idx c :memory) (make-idx 0)))
+        (offset 0)
+        (wide nil)
         (align (op-info-align info)))
     (multiple-value-bind (text tok) (prefixed-kw c "offset=")
       (when text
-        (setf offset (or (parse-u32-text text)
-                         (syntax-error-at tok "malformed offset ~A" text)))))
+        (setf offset (or (parse-u64-text text)
+                         (syntax-error-at tok "malformed offset ~A" text)))
+        (when (> offset #xFFFFFFFF) (setf wide tok))))
     (multiple-value-bind (text tok) (prefixed-kw c "align=")
       (when text
         (let ((a (parse-u32-text text)))
           (unless (and a (plusp a) (zerop (logand a (1- a))))
             (syntax-error-at tok "alignment must be a power of two: ~A" text))
           (setf align a))))
-    (make-instance 'memarg :offset offset :align align :memory (make-idx 0))))
+    (let ((memarg (make-instance 'memarg :offset offset :align align :memory memory)))
+      (when wide (push (cons memarg wide) *wide-offsets*))
+      memarg)))
 
 (defun second-item (c)
   "The non-comment item after the next one."
@@ -556,9 +582,15 @@ Values: the instructions and the stop token (NIL when C ran out)."
      (if (and (idx-tok-p (cpeek c)) (idx-tok-p (second-item c)))
          (list (parse-idx c :table) (parse-idx c :elem))
          (list (make-idx 0) (parse-idx c :elem))))
-    (:memory (list (make-idx 0)))
-    (:memory-copy (list (make-idx 0) (make-idx 0)))
-    (:memory-init (list (make-idx 0) (parse-idx c :data)))
+    (:memory (list (or (opt-idx c :memory) (make-idx 0))))
+    (:memory-copy
+     (if (idx-tok-p (cpeek c))
+         (list (parse-idx c :memory) (parse-idx c :memory))
+         (list (make-idx 0) (make-idx 0))))
+    (:memory-init
+     (if (and (idx-tok-p (cpeek c)) (idx-tok-p (second-item c)))
+         (list (parse-idx c :memory) (parse-idx c :data))
+         (list (make-idx 0) (parse-idx c :data))))
     (:ref-extern (list (parse-u32 c)))))
 
 (defun make-ref-func (idx)
@@ -593,8 +625,10 @@ Values: the instructions and the stop token (NIL when C ran out)."
 (defun make-import (import desc kind)
   (make-instance 'wasm-import :module (car import) :name (cdr import) :desc desc :kind kind))
 
-(defun i32-zero-offset ()
-  (list (make-instance 'instruction :op :i32.const :args (list 0))))
+(defun zero-offset (address-type)
+  "The offset expression of an inline segment: (i32.const 0) or (i64.const 0)."
+  (list (make-instance 'instruction :op (if (eq address-type :i64) :i64.const :i32.const)
+                                    :args (list 0))))
 
 (defun parse-elem-exprs (c)
   (loop for item = (cpeek c)
@@ -658,10 +692,11 @@ Values: the instructions and the stop token (NIL when C ran out)."
   (let* ((id (opt-id c))
          (name (id-name id))
          (exports (parse-inline-exports c))
-         (import (parse-inline-import c ctx)))
+         (import (parse-inline-import c ctx))
+         (address-type (opt-address-type c)))
     (cond
       (import
-       (let* ((limits (parse-limits c))
+       (let* ((limits (parse-limits c address-type))
               (desc (note-def (make-instance 'table :name name :limits limits
                                                     :ref-type (parse-val-type c *ref-types*))
                               id)))
@@ -677,7 +712,8 @@ Values: the instructions and the stop token (NIL when C ran out)."
                 (n (length items))
                 (table (note-def (make-instance 'table :name name
                                                        :limits (make-instance 'limits :minimum n
-                                                                                      :maximum n)
+                                                                                      :maximum n
+                                                                                      :address-type address-type)
                                                        :ref-type ref-type)
                                  id)))
            (expect-end gc)
@@ -685,13 +721,13 @@ Values: the instructions and the stop token (NIL when C ran out)."
                    (make-exports exports table name :table)
                    (list (make-instance 'element-segment
                                         :mode :active :table (target-idx table name :table)
-                                        :offset (i32-zero-offset)
+                                        :offset (zero-offset address-type)
                                         :ref-type (make-val-type
                                                    (if (eq (ref-type-heap-type ref-type) :func)
                                                        :funcref :externref))
                                         :items items))))))
       (t
-       (let* ((limits (parse-limits c))
+       (let* ((limits (parse-limits c address-type))
               (table (note-def (make-instance 'table :name name :limits limits
                                                      :ref-type (parse-val-type c *ref-types*))
                                id)))
@@ -701,10 +737,13 @@ Values: the instructions and the stop token (NIL when C ran out)."
   (let* ((id (opt-id c))
          (name (id-name id))
          (exports (parse-inline-exports c))
-         (import (parse-inline-import c ctx)))
+         (import (parse-inline-import c ctx))
+         (address-type (opt-address-type c)))
     (cond
       (import
-       (let ((desc (note-def (make-instance 'memory :name name :limits (parse-limits c)) id)))
+       (let ((desc (note-def (make-instance 'memory :name name
+                                                    :limits (parse-limits c address-type))
+                             id)))
          (cons (make-import import desc :memory) (make-exports exports desc name :memory))))
       ((head-p (cpeek c) "data")
        (let* ((gc (enter (cnext c)))
@@ -713,17 +752,20 @@ Values: the instructions and the stop token (NIL when C ran out)."
               (memory (note-def (make-instance 'memory :name name
                                                        :limits (make-instance 'limits
                                                                               :minimum pages
-                                                                              :maximum pages))
+                                                                              :maximum pages
+                                                                              :address-type address-type))
                                 id)))
          (expect-end gc)
          (append (list memory)
                  (make-exports exports memory name :memory)
                  (list (make-instance 'data-segment :mode :active
                                                     :memory (target-idx memory name :memory)
-                                                    :offset (i32-zero-offset)
+                                                    :offset (zero-offset address-type)
                                                     :bytes bytes)))))
       (t
-       (let ((memory (note-def (make-instance 'memory :name name :limits (parse-limits c)) id)))
+       (let ((memory (note-def (make-instance 'memory :name name
+                                                      :limits (parse-limits c address-type))
+                               id)))
          (cons memory (make-exports exports memory name :memory)))))))
 
 (defun parse-global-field (c ctx)
@@ -763,10 +805,11 @@ Values: the instructions and the stop token (NIL when C ran out)."
            (desc (ecase kind
                    (:func (make-instance 'func :name (id-name id)
                                                :type-use (parse-type-use gc :names t)))
-                   (:table (let ((limits (parse-limits gc)))
+                   (:table (let ((limits (parse-limits gc (opt-address-type gc))))
                              (make-instance 'table :name (id-name id) :limits limits
                                                    :ref-type (parse-val-type gc *ref-types*))))
-                   (:memory (make-instance 'memory :name (id-name id) :limits (parse-limits gc)))
+                   (:memory (make-instance 'memory :name (id-name id)
+                                                   :limits (parse-limits gc (opt-address-type gc))))
                    (:global (multiple-value-bind (type mutable) (parse-global-type gc)
                               (make-instance 'global :name (id-name id) :val-type type
                                                      :mutable mutable))))))
@@ -914,24 +957,27 @@ Values: the instructions and the stop token (NIL when C ran out)."
 
 (defun parse-module-fields (c ctx)
   "Fields from cursor C, each under a SKIP-FIELD restart.
-Values: fields, references (source order) and type-use entries."
-  (let ((fields '()) (refs '()) (uses '()))
+Values: fields, references (source order), type-use entries and wide memarg
+offsets (see *WIDE-OFFSETS*)."
+  (let ((fields '()) (refs '()) (uses '()) (wide '()))
     (loop for item = (cpeek c)
           while item
           do (cnext c)
              (unless (grp-p item) (unexpected item))
              (let ((leading (drain)))
                (restart-case
-                   (let ((*refs* '()) (*type-uses* '()) (*func* nil) (*labels* '()))
+                   (let ((*refs* '()) (*type-uses* '()) (*wide-offsets* '())
+                         (*func* nil) (*labels* '()))
                      (let ((nodes (parse-field item leading ctx)))
                        (note-fields ctx nodes)
                        (setf fields (revappend nodes fields)
                              refs (append *refs* refs)
-                             uses (append *type-uses* uses))))
+                             uses (append *type-uses* uses)
+                             wide (append *wide-offsets* wide))))
                  (skip-field ()
                    :report "Drop this module field and go on with the next one."
                    nil))))
-    (values (nreverse fields) (nreverse refs) (nreverse uses))))
+    (values (nreverse fields) (nreverse refs) (nreverse uses) (nreverse wide))))
 
 ;;; Resolution
 
@@ -1059,29 +1105,45 @@ second NEW of that name stays a duplicate."
           ((tu-entry-written entry)
            (syntax-error-at (tu-entry-where entry) "unknown type ~A" index)))))
 
-(defun resolve (fields refs uses)
-  "Resolve REFS and fill USES against the index spaces of FIELDS."
+(defun check-wide-offsets (wide spaces)
+  "Signal for an entry of WIDE whose memory is an i32 memory: its offset is not
+an i32 constant. An unknown memory is left to the validator."
+  (let ((memories (car (gethash :memory spaces))))
+    (loop for (memarg . tok) in wide
+          for k = (idx-value (memarg-memory memarg))
+          for memory = (and memories (integerp k) (< k (length memories)) (aref memories k))
+          when (and memory (eq :i32 (limits-address-type (memory-limits memory))))
+            do (syntax-error-at tok "i32 constant out of range: ~A" (tok-text tok)))))
+
+(defun resolve (fields refs uses &optional wide)
+  "Resolve REFS and fill USES against the index spaces of FIELDS, then check
+the WIDE memarg offsets against the address type of their memory."
   (let ((spaces (index-spaces fields)))
     (dolist (ref refs)
       (unless (eq (ref-space ref) :local) (resolve-ref ref spaces)))
     (dolist (entry uses)
       (fill-type-use entry spaces))
     (dolist (ref refs)
-      (when (eq (ref-space ref) :local) (resolve-ref ref spaces)))))
+      (when (eq (ref-space ref) :local) (resolve-ref ref spaces)))
+    (check-wide-offsets wide spaces)))
 
 ;;; Modules
 
+(defun parse-module-body (c id leading)
+  "The module of the fields at cursor C, a (module ...) group entered past its
+head and $ID (the id token or NIL)."
+  (let ((ctx (make-mctx)))
+    (multiple-value-bind (fields refs uses wide) (parse-module-fields c ctx)
+      (let ((trailing (drain)))
+        (resolve fields refs uses wide)
+        (make-instance 'wasm-module :name (id-name id) :fields fields
+                                    :comments leading :trailing-comments trailing)))))
+
 (defun parse-module-group (group leading)
   "The module of the (module ...) GROUP."
-  (let ((*pending* '())
-        (c (enter group))
-        (ctx (make-mctx)))
-    (let ((id (opt-id c)))
-      (multiple-value-bind (fields refs uses) (parse-module-fields c ctx)
-        (let ((trailing (drain)))
-          (resolve fields refs uses)
-          (make-instance 'wasm-module :name (id-name id) :fields fields
-                                      :comments leading :trailing-comments trailing))))))
+  (let* ((*pending* '())
+         (c (enter group)))
+    (parse-module-body c (opt-id c) leading)))
 
 (defun parse-module-items (items)
   "The module of top-level ITEMS: one (module ...) or bare fields."
@@ -1096,9 +1158,9 @@ second NEW of that name stays a duplicate."
                      (append (node-trailing-comments module) (drain)))
                module))
             ((field-group-p first)
-             (multiple-value-bind (fields refs uses) (parse-module-fields c (make-mctx))
+             (multiple-value-bind (fields refs uses wide) (parse-module-fields c (make-mctx))
                (let ((trailing (drain)))
-                 (resolve fields refs uses)
+                 (resolve fields refs uses wide)
                  (make-instance 'wasm-module :fields fields :trailing-comments trailing))))
             (t (syntax-error-at (or first (cons 1 1)) "unexpected token ~A: expected a module"
                                 (item-text first)))))))
@@ -1166,17 +1228,18 @@ MODULE is not modified."
     (cond ((head-p first "module")
            (values (parse-module-items items) :module nil))
           ((field-group-p first)
-           (multiple-value-bind (fields refs uses)
+           (multiple-value-bind (fields refs uses wide)
                (parse-module-fields c (ctx-for-fields old-fields))
              (let ((replaces (and redefine (redefinitions old-fields fields))))
                ;; NEW takes OLD's place, so names and inline-export targets
                ;; both resolve to OLD's index; the rest are appended.
-               (resolve (merge-fields old-fields fields replaces) refs uses)
+               (resolve (merge-fields old-fields fields replaces) refs uses wide)
                (values fields :fields replaces))))
           (t
-           (let ((*refs* '()) (*type-uses* '()) (*labels* '()) (*func* func))
+           (let ((*refs* '()) (*type-uses* '()) (*wide-offsets* '()) (*labels* '()) (*func* func))
              (let ((instrs (parse-instrs c)))
-               (resolve old-fields (reverse *refs*) (reverse *type-uses*))
+               (resolve old-fields (reverse *refs*) (reverse *type-uses*)
+                        (reverse *wide-offsets*))
                (values instrs :instructions nil)))))))
 
 (defun line-starts (src)

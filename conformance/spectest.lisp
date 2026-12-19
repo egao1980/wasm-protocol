@@ -21,6 +21,7 @@
     (format s "  (global (export \"global_f32\") f32 (f32.const 666.6))~%")
     (format s "  (global (export \"global_f64\") f64 (f64.const 666.6))~%")
     (format s "  (table (export \"table\") 10 20 funcref)~%")
+    (format s "  (table (export \"table64\") i64 10 20 funcref)~%")
     (format s "  (memory (export \"memory\") 1 2))~%")))
 
 (defvar *spectest-module* nil
@@ -56,12 +57,84 @@ print functions write one line each to OUTPUT when OUTPUT is non-NIL."
                                                      (first row) (rest row) output)))
                                             *spectest-prints*)))))
 
-(defun spec-fixture-directory ()
-  "The frozen WebAssembly 2.0 spec suite shipped with wasm-protocol."
-  (asdf:system-relative-pathname "wasm-protocol" "tests/fixtures/spec/"))
+(defparameter *spec-suites*
+  '((:wg-2.0 "tests/fixtures/spec/" nil)
+    (:wg-3.0 "tests/fixtures/spec-3.0/" t))
+  "Suite -> its directory under wasm-protocol and whether its files are in
+subdirectories.")
 
-(defun spec-fixture-files ()
-  "The .wast files of the spec suite, sorted by name."
-  (sort (directory (merge-pathnames (make-pathname :name :wild :type "wast")
-                                    (spec-fixture-directory)))
-        #'string< :key #'namestring))
+(defun suite-row (suite)
+  (or (assoc suite *spec-suites*)
+      (error 'type-error :datum suite
+                         :expected-type `(member ,@(mapcar #'first *spec-suites*)))))
+
+(defun spec-fixture-directory (&key (suite :wg-2.0))
+  "The directory of the frozen spec SUITE shipped with wasm-protocol: :wg-2.0
+(WebAssembly 2.0) or :wg-3.0 (the 3.0 files of the slices shipped so far)."
+  (let ((dir (asdf:system-relative-pathname "wasm-protocol"
+                                            (second (suite-row suite)))))
+    (or (probe-file dir) dir)))
+
+(defun spec-fixture-files (&key (suite :wg-2.0))
+  "The .wast files of the spec SUITE, sorted by path relative to its directory
+(:wg-3.0 takes subdirectories too)."
+  (let ((root (spec-fixture-directory :suite suite)))
+    (sort (directory (merge-pathnames
+                      (make-pathname :directory (and (third (suite-row suite))
+                                                     '(:relative :wild-inferiors))
+                                     :name :wild :type "wast")
+                      root))
+          #'string< :key (lambda (path) (enough-namestring path root)))))
+
+(defparameter *superseded-commands*
+  '(("align.wast"
+     (891 . "alignment bits up to 63 are well-formed in WebAssembly 3.0 (invalid instead)")
+     (910 . "alignment bits up to 63 are well-formed in WebAssembly 3.0 (invalid instead)")
+     (929 . "alignment bits up to 63 are well-formed in WebAssembly 3.0 (invalid instead)")
+     (948 . "memarg bit 6 means a memory index follows in WebAssembly 3.0")
+     (967 . "memarg bit 6 means a memory index follows in WebAssembly 3.0"))
+    ("memory.wast"
+     (10 . "multiple memories are valid in WebAssembly 3.0")
+     (11 . "multiple memories are valid in WebAssembly 3.0"))
+    ("imports.wast"
+     (487 . "multiple memories are valid in WebAssembly 3.0")
+     (491 . "multiple memories are valid in WebAssembly 3.0")
+     (495 . "multiple memories are valid in WebAssembly 3.0"))
+    ("binary.wast"
+     (125 . "the reserved byte is a memory index in WebAssembly 3.0 (unknown memory: invalid)")
+     (145 . "the zero byte expected is a memory index in WebAssembly 3.0")
+     (165 . "the zero byte expected is a memory index in WebAssembly 3.0")
+     (184 . "the zero byte expected is a memory index in WebAssembly 3.0")
+     (203 . "the zero byte expected is a memory index in WebAssembly 3.0")
+     (223 . "the reserved byte is a memory index in WebAssembly 3.0 (unknown memory: invalid)")
+     (242 . "the zero byte expected is a memory index in WebAssembly 3.0")
+     (261 . "the zero byte expected is a memory index in WebAssembly 3.0")
+     (279 . "the zero byte expected is a memory index in WebAssembly 3.0")
+     (297 . "the zero byte expected is a memory index in WebAssembly 3.0"))
+    ("binary-leb128.wast"
+     (217 . "limits are u64 for 64-bit memories in WebAssembly 3.0")
+     (225 . "limits are u64 for 64-bit memories in WebAssembly 3.0")))
+  "wg-2.0 file name -> ((line . reason) ...), in script order: the commands
+WebAssembly 3.0 makes valid or well-formed.")
+
+(defun spec-superseded-commands (path)
+  "((line . reason) ...) of the commands of the wg-2.0 fixture file PATH that
+WebAssembly 3.0 changed, in script order; NIL for any other file."
+  (let ((file (ignore-errors (probe-file path))))
+    (and file
+         (equal (pathname-directory file)
+                (pathname-directory (spec-fixture-directory :suite :wg-2.0)))
+         (copy-alist (rest (assoc (file-namestring file) *superseded-commands*
+                                  :test #'string=))))))
+
+(defun fixture-name (path)
+  "The report name of fixture file PATH: its path relative to the wg-3.0
+directory for a file under it, else its file name."
+  (let* ((file (ignore-errors (probe-file path)))
+         (root (spec-fixture-directory :suite :wg-3.0))
+         (top (pathname-directory root))
+         (dir (and file (pathname-directory file))))
+    (if (and dir (>= (length dir) (length top))
+             (equal top (subseq dir 0 (length top))))
+        (enough-namestring file root)
+        (file-namestring path))))

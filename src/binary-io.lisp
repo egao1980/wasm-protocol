@@ -100,6 +100,13 @@ unused-bit rules. Errors carry the spec's messages at the integer's offset."
 
 (defun in-u32 (cur) (in-leb cur 32 nil))
 
+(defun in-u64 (cur) (in-leb cur 64 nil))
+
+(defparameter *limits-flags*
+  '((#x00 :i32 nil) (#x01 :i32 t) (#x04 :i64 nil) (#x05 :i64 t))
+  "Limits flag byte -> address type and whether a maximum follows. Any other
+flag (the shared bit 0x02 among them) is malformed.")
+
 (defun in-fixed (cur nbytes)
   (let ((value 0))
     (dotimes (i nbytes value)

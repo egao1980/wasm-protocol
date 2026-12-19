@@ -44,9 +44,12 @@
   (out-sized sink (utf-8-octets string)))
 
 (defun out-limits (sink limits)
-  (if (limits-max limits)
-      (progn (out-byte sink 1) (out-u sink (limits-min limits)) (out-u sink (limits-max limits)))
-      (progn (out-byte sink 0) (out-u sink (limits-min limits)))))
+  (let* ((max (limits-max limits))
+         (flag (first (find (list (limits-address-type limits) (and max t))
+                            *limits-flags* :key #'rest :test #'equal))))
+    (out-byte sink flag)
+    (out-u sink (limits-min limits))
+    (when max (out-u sink max))))
 
 (defun out-idx (sink idx)
   (out-u sink (if idx (idx-value idx) 0)))
@@ -118,10 +121,6 @@ the type-use -> index table."
     (out-byte sink (car code))
     (when (cdr code) (out-u sink (cdr code)))))
 
-(defun check-memory-zero (idx insn)
-  (when (and idx (not (eql 0 (idx-value idx))))
-    (encode-error insn "memory index ~A needs multi-memory (3.0)" (idx-value idx))))
-
 (defun int-arg (insn bits)
   (let ((value (first (instruction-args insn))))
     (unless (integerp value)
@@ -145,11 +144,15 @@ the type-use -> index table."
         (t (out-s sink (type-index-of use insn)))))
 
 (defun out-memarg (sink memarg insn)
-  (let ((align (memarg-align memarg)))
+  "Log2 alignment, with bit 6 and the memory index only for a memory other than 0."
+  (let ((align (memarg-align memarg))
+        (memory (let ((idx (memarg-memory memarg))) (if idx (idx-value idx) 0))))
     (unless (and (integerp align) (plusp align) (= 1 (logcount align)))
       (encode-error insn "alignment ~A is not a power of two" align))
-    (check-memory-zero (memarg-memory memarg) insn)
-    (out-u sink (1- (integer-length align)))
+    (if (eql memory 0)
+        (out-u sink (1- (integer-length align)))
+        (progn (out-u sink (logior #x40 (1- (integer-length align))))
+          (out-u sink memory)))
     (out-u sink (memarg-offset memarg))))
 
 (defun out-instr (sink insn)
@@ -191,15 +194,9 @@ the type-use -> index table."
             (out-byte sink byte)))
          (:table-copy (out-idx sink (first args)) (out-idx sink (second args)))
          (:table-init (out-idx sink (second args)) (out-idx sink (first args)))
-         (:memory (check-memory-zero (first args) insn) (out-byte sink 0))
-         (:memory-copy
-          (check-memory-zero (first args) insn)
-          (check-memory-zero (second args) insn)
-          (out-byte sink 0) (out-byte sink 0))
-         (:memory-init
-          (check-memory-zero (first args) insn)
-          (out-idx sink (second args))
-          (out-byte sink 0))
+         (:memory (out-idx sink (first args)))
+         (:memory-copy (out-idx sink (first args)) (out-idx sink (second args)))
+         (:memory-init (out-idx sink (second args)) (out-idx sink (first args)))
          (:i32 (out-s sink (int-arg insn 32)))
          (:i64 (out-s sink (int-arg insn 64)))
          (:f32 (out-fixed sink (bits-arg insn 32) 4))

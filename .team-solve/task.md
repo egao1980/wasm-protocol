@@ -1,19 +1,40 @@
 ---
 system: wasm-protocol
 test-system: wasm-protocol/tests
-brief: ../lane-cl-stack-wasm-snapshot/docs/capabilities/wasm.md
+brief: ../lane-cl-stack-wasm-3/docs/capabilities/wasm.md
 ---
 
-# Slice 6: snapshot-instance
+# WebAssembly 3.0, slice 1: multiple memories, 64-bit memories and tables (wasm-protocol#30)
 
-Implement "## Slice 6: snapshots (save an idle instance as a standard module)" of the brief. Slice 6 is locked: its Surface, tables, conditions, messages and Locked decisions are the contract. The tests in `tests/snapshot-*.lisp` are the spec.
+Implement the brief's section "WebAssembly 3.0, slice 1: multiple memories,
+64-bit memories and tables" in wasm-protocol (part of #4, epic cl-stack#946):
 
-- `snapshot-instance` (protocol generic, one argument `instance`): replaces the slice-4 reserved operation (lambda list `(object &rest args)` goes). Method on `wasm-instance`: `:snapshot` capability check (`wasm-not-supported`, operation `snapshot-instance`), then `wasm-call-running` when `engine-calls` of the instance's engine is non-empty, then builds a new `wasm-module` from the public engine interface only (`instance-module`, `instance-extern`, `global-value`, `memory-size` / `memory-read`, `table-size` / `table-ref`, `engine-calls`, `segment-dropped-p`). Default method on T: `wasm-not-supported`. The instance and its module are not modified.
-- What the snapshot holds: the brief's table (start dropped; mutable globals as one constant instruction; memory / table min = current size; data segments passive, empty when dropped; element segments declarative when dropped, passive otherwise; imports kept and never read), then generated active data segments (16-zero rule, signed i32 offsets) and active element segments (runs of non-null elements), no names, no comments. The result validates and round-trips through `write-wasm` / `read-wasm`. Memories may be large (a test uses 32769 pages through a sparse memory): read them in bounded chunks.
-- `segment-dropped-p (instance kind index)`: engine generic, no default method.
-- Conditions: `wasm-snapshot-error` (under `wasm-error`; readers `-instance`, `-message`; initargs `:instance :message`), `wasm-call-running` (`:calls`, reader `wasm-call-running-calls`), `wasm-snapshot-value-error` (`:extern :index :value`, readers `-extern`, `-index`, `-value`; restart `use-null`). Reports as in the brief.
-- `use-null (&optional condition)` restart function; `control-error` without the restart.
-- Capability row: `:snapshot` operations `(snapshot-instance segment-dropped-p)`.
-- The new names are already exported from `src/package.lisp` (part of the contract).
-- Docstrings on every new public symbol; a README line for snapshots; bump `wasm-protocol.asd` to 0.6.0.
-- The existing suite stays green.
+- WAT reader and printer: memory indices on loads, stores and `memory.*`;
+  `i64` address types on memories and tables (fields, imports, inline data and
+  elem); 64-bit offsets.
+- Binary reader and writer: memarg bit 6 + memidx, memidx immediates on
+  `memory.*`, limits flags 0x04 / 0x05 (u64 limits); shared flags malformed.
+- Validator: any number of memories; address types for memory and table
+  instructions, `call_indirect`, data and element offsets; 3.0 bounds and
+  messages.
+- Snapshots: every memory and table; i64 offsets for 64-bit ones.
+- `.wast`: `(module definition …)` / `(module instance …)` commands.
+- Conformance (`conformance/`): `spec-fixture-directory` / `spec-fixture-files`
+  with `:suite` (`:wg-2.0` default, `:wg-3.0` recursive), `run-wast` names 3.0
+  files by relative path, skips `spec-superseded-commands` and reports them in
+  `wast-report-skipped`; runs `module-definition` / `module-instance`;
+  `spectest` gets `table64`. Both new symbols are already exported from
+  `conformance/package.lisp`.
+
+Acceptance: `tests/spec-3.lisp` over the 66 frozen wg-3.0 files in
+`tests/fixtures/spec-3.0/` (references in `tests/fixtures/reference-3.0/`),
+`tests/memory64.lisp`, `tests/engine-runner-3.lisp`,
+`tests/snapshot-memory64.lisp`, and the adjusted 2.0 counts in
+`tests/validate-spec.lisp`, `tests/binary-spec.lisp`,
+`tests/engine-runner-spec.lisp`. Every existing test stays green.
+
+Do not edit `tests/` (fixtures included), this file or the brief. Version bump
+to 0.8.0 in the .asd and the README status line are part of the work.
+Lisp files: lisp-mcp edits only (mcp__lisp-code__*), live image through
+mcp__lisp-image__* with a connection named after your step; disconnect it
+(kill) when you finish.

@@ -15,28 +15,58 @@
             (incf (cdr entry))
             (setf counts (append counts (list (cons (wast-command-kind command) 1)))))))))
 
-(deftest runner-over-the-spec-suite
+(defun counts-without-skipped (counts report)
+  "COUNTS less the commands REPORT skipped, kinds left with none dropped."
+  (loop for (kind . n) in counts
+        for left = (- n (count kind (wast-report-skipped report) :key #'second))
+        when (plusp left)
+          collect (cons kind left)))
+
+(defun check-runner-over (files &key malformed-count invalid-count skipped-count)
   (let ((engine (engine :max-depth 200 :fuel 100000))
-        (malformed 0) (malformed-passed 0) (invalid 0) (invalid-passed 0)
-        (aborted '()) (miscounted '()))
-    (dolist (path (spec-fixture-files))
+        (malformed 0) (malformed-passed 0) (invalid 0) (invalid-passed 0) (skipped 0)
+        (aborted '()) (miscounted '()) (unlisted '()))
+    (dolist (path files)
       (let ((report (value-or-condition (run-wast path engine))))
         (if (not (typep report 'wast-report))
             (push (cons (file-namestring path) (princ-to-string report)) aborted)
-            (let ((counts (command-counts path)))
+            (let ((counts (counts-without-skipped (command-counts path) report))
+                  (superseded (spec-superseded-commands path)))
               (unless (equal (mapcar #'car counts) (wast-report-kinds report))
                 (push (list (file-namestring path) :kinds) miscounted))
               (loop for (kind . n) in counts
                     unless (eql n (wast-report-total report kind))
                       do (push (list (file-namestring path) kind n (wast-report-total report kind))
                                miscounted))
+              (dolist (entry (wast-report-skipped report))
+                (incf skipped)
+                (unless (and (assoc (first entry) superseded) (stringp (third entry)))
+                  (push (cons (file-namestring path) entry) unlisted)))
+              (unless (= (length superseded) (length (wast-report-skipped report)))
+                (push (list (file-namestring path) :skipped (length superseded)
+                            (length (wast-report-skipped report)))
+                      miscounted))
               (incf malformed (wast-report-total report :assert-malformed))
               (incf malformed-passed (wast-report-passed report :assert-malformed))
               (incf invalid (wast-report-total report :assert-invalid))
               (incf invalid-passed (wast-report-passed report :assert-invalid))))))
     (ok (null aborted) (format nil "no file aborted: ~S" aborted))
     (ok (null miscounted) (format nil "every command counted: ~S" miscounted))
-    (ok (= 1300 malformed) (format nil "~D assert_malformed" malformed))
+    (ok (null unlisted) (format nil "every skipped command is superseded: ~S" unlisted))
+    (ok (= skipped-count skipped) (format nil "~D commands skipped" skipped))
+    (when malformed-count
+      (ok (= malformed-count malformed) (format nil "~D assert_malformed" malformed)))
     (ok (= malformed malformed-passed) (format nil "malformed passed ~D of ~D" malformed-passed malformed))
-    (ok (= 1477 invalid) (format nil "~D assert_invalid" invalid))
+    (when invalid-count
+      (ok (= invalid-count invalid) (format nil "~D assert_invalid" invalid)))
     (ok (= invalid invalid-passed) (format nil "invalid passed ~D of ~D" invalid-passed invalid))))
+
+(deftest runner-over-the-spec-suite
+  ;; 22 commands of wg-2.0 are superseded by WebAssembly 3.0 (slice 1).
+  (check-runner-over (spec-fixture-files) :malformed-count 1283 :invalid-count 1472
+                                          :skipped-count 22))
+
+(deftest runner-over-the-spec-3-suite
+  (let ((files (ignore-errors (spec-fixture-files :suite :wg-3.0))))
+    (ok (= 66 (length files)) (format nil "~D wg-3.0 files" (length files)))
+    (check-runner-over files :skipped-count 0)))

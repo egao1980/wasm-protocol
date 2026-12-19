@@ -51,6 +51,11 @@ or NIL when TEXT is not integer syntax."
   (multiple-value-bind (value signed) (parse-integer-text text)
     (and value (not signed) (< value (expt 2 32)) value)))
 
+(defun parse-u64-text (text)
+  "TEXT as an unsigned 64-bit integer, or NIL."
+  (multiple-value-bind (value signed) (parse-integer-text text)
+    (and value (not signed) (< value (expt 2 64)) value)))
+
 (defun parse-int-const (text bits)
   "TEXT as an iBITS constant, stored signed, or NIL."
   (multiple-value-bind (value signed) (parse-integer-text text)

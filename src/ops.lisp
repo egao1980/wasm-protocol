@@ -95,7 +95,7 @@ address operand (the address type of the instruction's memory)."
   (add-op "memory.size" :memory 0 1 nil '(() (:addr)))
   (add-op "memory.grow" :memory 1 1 nil '((:addr) (:addr)))
   (add-op "memory.fill" :memory 3 0 nil '((:addr :i32 :addr) ()))
-  (add-op "memory.copy" :memory-copy 3 0 nil '((:addr :addr :addr) ()))
+  (add-op "memory.copy" :memory-copy 3 0 nil '((:addr :src-addr :copy-length) ()))
   (add-op "memory.init" :memory-init 3 0 nil '((:addr :i32 :i32) ()))
   (add-op "data.drop" :data 0 0 nil '(() ()))
   ;; constants

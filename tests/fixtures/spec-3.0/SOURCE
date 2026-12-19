@@ -1,0 +1,15 @@
+WebAssembly spec test suite, core tests (WebAssembly 3.0), frozen fixtures.
+
+Repository: https://github.com/WebAssembly/spec
+Commit:     9d36019973201a19f9c9ebb0f10828b2fe2374aa (tag wg-3.0)
+Commit date: 2025-09-26
+Fetched:    2026-12-19
+Path:       test/core/ (same relative paths)
+License:    Apache-2.0, see LICENSE in this directory (copied from test/LICENSE
+            at the same commit). Files are unmodified.
+
+Files arrive one feature slice at a time (wasm-protocol#4); only files whose
+features are implemented are here. Every file here must pass.
+
+Slice 1 (#30, multiple memories, 64-bit memories and tables):
+  multi-memory/*.wast (41), memory64/*.wast (25)

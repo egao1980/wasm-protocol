@@ -7,7 +7,7 @@
     (ok (typep spectest 'wasm-instance))
     (ok (equal '("global_f32" "global_f64" "global_i32" "global_i64"
                  "memory" "print" "print_f32" "print_f64" "print_f64_f64"
-                 "print_i32" "print_i32_f32" "print_i64" "table")
+                 "print_i32" "print_i32_f32" "print_i64" "table" "table64")
                (sort (mapcar #'car (instance-exports spectest)) #'string<)))))
 
 (deftest spectest-functions

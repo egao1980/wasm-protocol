@@ -21,18 +21,24 @@ read-wat, a binary module read with read-wasm."
     (:quote (read-wat (wast-command-module-source command)))
     (:binary (read-wasm (wast-command-module-source command)))))
 
+(defun superseded-p (path line)
+  "True when the 2.0 command of PATH at LINE is one WebAssembly 3.0 changed."
+  (assoc line (wasm-protocol/conformance:spec-superseded-commands path)))
+
 (defun invalid-commands (path)
   (loop for c in (read-wast path)
         when (and (eq :assert-invalid (wast-command-kind c))
                   (wast-command-module-form c)
-                  (not (skipped-invalid-p path (wast-command-line c))))
+                  (not (skipped-invalid-p path (wast-command-line c)))
+                  (not (superseded-p path (wast-command-line c))))
           collect c))
 
 (defun valid-commands (path)
   (loop for c in (read-wast path)
         when (and (wast-command-module-form c)
                   (member (wast-command-kind c)
-                          '(:module :assert-trap :assert-unlinkable :assert-uninstantiable)))
+                          '(:module :module-definition :assert-trap :assert-unlinkable
+                            :assert-uninstantiable)))
           collect c))
 
 (defun refusal (command)
@@ -55,8 +61,9 @@ of any other error, or NIL when it validates."
                                   (cons (wast-command-line c) result)
                                   (wast-command-line c)))))
         (ok (null failures) (report path failures "assert_invalid not refused"))))
-    (ok (= 1477 total)
-        (format nil "~D assert_invalid modules, ~D skipped" total (length *invalid-skips*)))
+    (ok (= 1472 total)
+        (format nil "~D assert_invalid modules, ~D skipped, 5 superseded by 3.0" total
+                (length *invalid-skips*)))
     (ok (= refused total) (format nil "invalid refused ~D of ~D" refused total))))
 
 (deftest spec-suite-invalid-messages

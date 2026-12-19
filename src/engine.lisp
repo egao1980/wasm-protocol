@@ -126,9 +126,10 @@ kinds).")
 ;;; Linking
 
 (defun limits-match-p (provided wanted)
-  "PROVIDED limits match WANTED: min not smaller; when WANTED has a max, PROVIDED
-has one and it is not larger."
-  (and (>= (limits-min provided) (limits-min wanted))
+  "PROVIDED limits match WANTED: the same address type, min not smaller; when
+WANTED has a max, PROVIDED has one and it is not larger."
+  (and (eq (limits-address-type provided) (limits-address-type wanted))
+       (>= (limits-min provided) (limits-min wanted))
        (or (null (limits-max wanted))
            (and (limits-max provided) (<= (limits-max provided) (limits-max wanted))))))
 
