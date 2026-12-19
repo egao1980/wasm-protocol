@@ -115,6 +115,7 @@ kind still takes its place in the order of first appearance."
   (let ((arg (first (instruction-args insn))))
     (case (instruction-op insn)
       ((:i32.const :i64.const) arg)
+      (:v128.const arg)
       (:f32.const (make-wasm-float :f32 arg))
       (:f64.const (make-wasm-float :f64 arg))
       (:ref.null :null)
@@ -131,6 +132,26 @@ kind still takes its place in the order of first appearance."
               (unless (typep extern 'global-extern)
                 (error "no global ~S" name))
               (list (global-value extern)))))))
+
+(defun v128-matches-p (args value)
+  "VALUE (a v128, one integer) matches v128.const ARGS: (BITS) by bits, (BITS
+SHAPE LANES) lane by lane, a NaN pattern lane by the float predicates."
+  (destructuring-bind (bits &optional shape lanes) args
+    (and (integerp value)
+         (<= 0 value (1- (ash 1 128)))
+         (if (null shape)
+             (= bits value)
+             (let ((width (if (eq shape :f32x4) 32 64))
+                   (kind (if (eq shape :f32x4) :f32 :f64)))
+               (loop for lane in lanes
+                     for shift from 0 by width
+                     for actual = (ldb (byte width shift) value)
+                     always (case lane
+                              (:nan-canonical
+                               (wasm-float-canonical-nan-p (make-wasm-float kind actual)))
+                              (:nan-arithmetic
+                               (wasm-float-arithmetic-nan-p (make-wasm-float kind actual)))
+                              (t (= lane actual)))))))))
 
 (defun expected-value-p (insn value)
   (let ((arg (first (instruction-args insn))))
@@ -149,6 +170,9 @@ kind still takes its place in the order of first appearance."
         (:ref.null (eq value :null))
         (:ref.extern (eql value arg))
         (:ref.func (typep value 'function-extern))
+        (:v128.const (v128-matches-p (instruction-args insn) value))
+        (:either (some (lambda (alternative) (expected-value-p alternative value))
+                       (instruction-args insn)))
         (t nil)))))
 
 (defun signalled (thunk)

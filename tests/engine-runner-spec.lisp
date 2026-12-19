@@ -62,11 +62,11 @@
     (ok (= invalid invalid-passed) (format nil "invalid passed ~D of ~D" invalid-passed invalid))))
 
 (deftest runner-over-the-spec-suite
-  ;; 25 commands of wg-2.0 are superseded by WebAssembly 3.0 (slices 1 and 3).
-  (check-runner-over (spec-fixture-files) :malformed-count 1280 :invalid-count 1472
-                                          :skipped-count 25))
+  ;; 26 commands of wg-2.0 are superseded by WebAssembly 3.0 (slices 1, 3 and 5).
+  (check-runner-over (spec-fixture-files) :malformed-count 1279 :invalid-count 1472
+                                          :skipped-count 26))
 
 (deftest runner-over-the-spec-3-suite
   (let ((files (ignore-errors (spec-fixture-files :suite :wg-3.0))))
-    (ok (= 87 (length files)) (format nil "~D wg-3.0 files" (length files)))
+    (ok (= 153 (length files)) (format nil "~D wg-3.0 files" (length files)))
     (check-runner-over files :skipped-count 0)))

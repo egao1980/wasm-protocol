@@ -76,6 +76,35 @@
       (ok (eq (instance-export instance "add") f))
       (ok (and (typep f 'function-extern) (equal '(7) (invoke instance f '(3 4))))))))
 
+;;; WebAssembly 3.0 slice 5 (wasm-protocol#34): v128 through invoke and host functions.
+
+(defparameter *v128-wat*
+  "(module (import `h` `swap` (func $s (param v128) (result v128)))
+     (func (export `call`) (param v128) (result v128) (call $s (local.get 0)))
+     (func (export `id`) (param v128) (result v128) (local.get 0)))")
+
+(deftest v128-pass-through
+  (let* ((seen '())
+         (result -1)
+         (instance (inst *v128-wat*
+                         :imports `(("h" . (("swap" . ,(host '(:v128) '(:v128)
+                                                             (lambda (x) (push x seen) result)
+                                                             :name "swap"))))))))
+    (ok (equal (list #x0F0E0D0C0B0A09080706050403020100)
+               (invoke instance "id" (list #x0F0E0D0C0B0A09080706050403020100)))
+        "a v128 in and out")
+    (ok (equal (list (1- (expt 2 128))) (invoke instance "id" '(-1))) "negative in, unsigned out")
+    (ok (typep (caught (invoke instance "id" (list (expt 2 128)))) 'wasm-value-error) "out of range")
+    (ok (typep (caught (invoke instance "id" (list (f32 0)))) 'wasm-value-error))
+    (ok (equal (list (1- (expt 2 128))) (invoke instance "call" '(-2)))
+        "a host result taken modulo 2^128")
+    (ok (equal (list (- (expt 2 128) 2)) seen) "host arguments are unsigned")
+    (setf result (expt 2 128))
+    (ok (typep (caught (invoke instance "call" '(0))) 'wasm-value-error) "a host result out of range"))
+  (let ((h (host '(:v128 :i32) '(:v128) (lambda (v i) (declare (ignore i)) v))))
+    (ok (equal '((:v128 :i32) (:v128)) (type-signature (host-function-type h))))
+    (ok (equal (list (1- (expt 2 128))) (call-function h '(-1 0))) "call-function converts too")))
+
 (deftest host-functions
   (let* ((seen '())
          (instance (calls-instance :log (lambda (x) (push x seen) (values)))))

@@ -119,7 +119,8 @@ changed."
          (:i32 (const-insn :i32.const (wasm-signed v 32)))
          (:i64 (const-insn :i64.const (wasm-signed v 64)))
          (:f32 (const-insn :f32.const (wasm-float-bits v)))
-         (:f64 (const-insn :f64.const (wasm-float-bits v))))))
+         (:f64 (const-insn :f64.const (wasm-float-bits v)))
+         (:v128 (const-insn :v128.const v)))))
     (ref-type
      (let ((heap (ref-type-heap-type val-type)))
        (cond ((eq value :null) (const-insn :ref.null heap))

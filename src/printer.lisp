@@ -123,6 +123,17 @@ string."
     (:nan-arithmetic "nan:arithmetic")
     (t (float-bits-text arg bits))))
 
+(defun v128-const-text (args)
+  "The immediates of v128.const ARGS: i32x4 and four unsigned hex lanes, lane 0
+first; a .wast result with NaN-pattern lanes in its own shape."
+  (destructuring-bind (bits &optional shape lanes) args
+    (if shape
+        (let ((width (if (eq shape :f32x4) 32 64)))
+          (format nil " ~(~A~)~{ ~A~}" shape
+                  (mapcar (lambda (lane) (float-arg-text lane width)) lanes)))
+        (format nil " i32x4~{ 0x~(~X~)~}"
+                (loop for i below 4 collect (ldb (byte 32 (* 32 i)) bits))))))
+
 (defun plain-text (insn)
   (let* ((op (instruction-op insn))
          (info (op-info-of op))
@@ -134,6 +145,10 @@ string."
         (:f32 (format s " ~A" (float-arg-text (first args) 32)))
         (:f64 (format s " ~A" (float-arg-text (first args) 64)))
         (:memarg (write-string (memarg-text (first args) info) s))
+        (:memarg-lane (format s "~A ~D" (memarg-text (first args) info) (second args)))
+        (:v128 (write-string (v128-const-text args) s))
+        (:lane (format s " ~D" (first args)))
+        (:shuffle (format s "~{ ~D~}" (first args)))
         (:call-indirect (format s " ~A~A" (idx-text (first args)) (type-use-text (second args))))
         (:select (when args
                    (format s " (result~{ ~A~})" (mapcar #'vt-text (first args)))))

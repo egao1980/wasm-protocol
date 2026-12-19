@@ -1,14 +1,15 @@
 (in-package #:wasm-protocol)
 
 ;;; Validation, part 1: type matching, the context and the typer (operand and
-;;; control stacks). The spec's validation algorithm, WebAssembly 2.0 without
-;;; SIMD, in the order of the reference interpreter (valid.ml).
+;;; control stacks). The spec's validation algorithm (WebAssembly 2.0 and the 3.0
+;;; slices so far, SIMD included), in the order of the reference interpreter
+;;; (valid.ml).
 
 ;;; Type matching
 
 ;;; Closed type keys (3.0 slice 3). A heap-type index means type N of the
 ;;; module it sits in; its closed key is module-free and EQUAL-comparable:
-;;;   key ::= :i32 | :i64 | :f32 | :f64 | (:ref NULLABLE HEAP)
+;;;   key ::= :i32 | :i64 | :f32 | :f64 | :v128 | (:ref NULLABLE HEAP)
 ;;;   HEAP ::= :func | :extern | :bot | (:func (KEY ...) (KEY ...)) | (:self) | :unknown
 ;;; A type refers to earlier types and itself only (singleton rec groups), so a
 ;;; key is a finite tree; (:self) is a reference of a type to itself.
@@ -143,7 +144,7 @@ params and results)."
 
 (defvar *designator-types*
   (let ((table (make-hash-table :test 'eq)))
-    (dolist (designator '(:i32 :i64 :f32 :f64 :funcref :externref :exnref) table)
+    (dolist (designator '(:i32 :i64 :f32 :f64 :v128 :funcref :externref :exnref) table)
       (setf (gethash designator table) (make-val-type designator))))
   "One shared, never modified val-type per designator, made at load time.")
 
@@ -478,23 +479,30 @@ Values: the address type of its (destination) memory, or NIL, and that of its
 source memory."
   (let ((args (instruction-args insn)))
     (flet ((memory-addr (idx)
-             (address-type (memory-limits (ctx-ref ctx :memory idx insn)))))
-      (case (op-info-imm info)
-        (:memarg
-         (let* ((memarg (first args))
-                (addr (memory-addr (memarg-memory memarg))))
-           (when (> (memarg-align memarg) (op-info-align info))
-             (invalid ctx "alignment must not be larger than natural" insn))
-           (when (and (eq addr (designator-type :i32))
-                      (> (memarg-offset memarg) #xFFFFFFFF))
-             (invalid ctx "offset out of range" insn))
-           addr))
-        (:memory (memory-addr (first args)))
-        (:memory-copy (let ((dst (memory-addr (first args))))
-                        (values dst (memory-addr (second args)))))
-        (:memory-init (prog1 (memory-addr (first args)) (ctx-ref ctx :data (second args) insn)))
-        (:data (ctx-ref ctx :data (first args) insn) nil)
-        (t nil)))))
+             (address-type (memory-limits (ctx-ref ctx :memory idx insn))))
+           (check-lane (lane limit)
+             (unless (< lane limit)
+               (invalid ctx "invalid lane index" insn))))
+      (flet ((check-memarg (memarg)
+               (let ((addr (memory-addr (memarg-memory memarg))))
+                 (when (> (memarg-align memarg) (op-info-align info))
+                   (invalid ctx "alignment must not be larger than natural" insn))
+                 (when (and (eq addr (designator-type :i32))
+                            (> (memarg-offset memarg) #xFFFFFFFF))
+                   (invalid ctx "offset out of range" insn))
+                 addr)))
+        (case (op-info-imm info)
+          (:memarg (check-memarg (first args)))
+          (:memarg-lane (prog1 (check-memarg (first args))
+                          (check-lane (second args) (op-lane-count info))))
+          (:lane (check-lane (first args) (op-lane-count info)) nil)
+          (:shuffle (dolist (lane (first args)) (check-lane lane 32)) nil)
+          (:memory (memory-addr (first args)))
+          (:memory-copy (let ((dst (memory-addr (first args))))
+                          (values dst (memory-addr (second args)))))
+          (:memory-init (prog1 (memory-addr (first args)) (ctx-ref ctx :data (second args) insn)))
+          (:data (ctx-ref ctx :data (first args) insn) nil)
+          (t nil))))))
 
 (defun check-instruction (ctx insn)
   (let* ((op (instruction-op insn))
@@ -897,7 +905,7 @@ them must be set before it is read."
   "INSN may appear in a constant expression (2.0: constants, ref.null, ref.func,
 global.get of an immutable global)."
   (case (instruction-op insn)
-    ((:i32.const :i64.const :f32.const :f64.const :ref.null :ref.func) t)
+    ((:i32.const :i64.const :f32.const :f64.const :v128.const :ref.null :ref.func) t)
     (:global.get (not (global-mutable (ctx-ref ctx :global (first (instruction-args insn)) insn))))
     (t nil)))
 

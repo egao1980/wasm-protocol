@@ -188,6 +188,10 @@ index, then a u64 offset."
                            (table (new-idx (in-u32 cur) :table)))
                       (list table use)))
     (:memarg (list (in-memarg cur)))
+    (:memarg-lane (let ((memarg (in-memarg cur))) (list memarg (in-u8 cur))))
+    (:v128 (list (in-fixed cur 16)))
+    (:lane (list (in-u8 cur)))
+    (:shuffle (list (loop repeat 16 collect (in-u8 cur))))
     (:heap-type (list (in-heap-type cur)))
     (:table-copy (let ((dst (new-idx (in-u32 cur) :table)))
                    (list dst (new-idx (in-u32 cur) :table))))
@@ -229,6 +233,7 @@ outside the try_table."
 
 (defun in-instr (cur byte start stack func)
   (let ((info (cond ((= byte #xFC) (gethash (in-u32 cur) *op-by-fc*))
+                    ((= byte #xFD) (gethash (in-u32 cur) *op-by-fd*))
                     ((= byte #x1C) (find-op "select"))
                     (t (aref *op-by-byte* byte)))))
     (unless info (binary-error cur start "illegal opcode ~2,'0X" byte))

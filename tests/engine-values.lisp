@@ -124,7 +124,7 @@
     (ok (eq h (to-wasm-value h (make-val-type :funcref))))
     (ok (typep (caught (to-wasm-value 5 :funcref)) 'wasm-value-error))
     (ok (typep (caught (to-wasm-value object :funcref)) 'wasm-value-error))
-    (ok (typep (caught (to-wasm-value 1 :v128)) 'error) "an unknown type designator is an error")))
+    (ok (typep (caught (to-wasm-value 1 :v256)) 'error) "an unknown type designator is an error")))
 
 (deftest value-equality
   (ok (wasm-value-equal 1 1))
@@ -136,6 +136,30 @@
   (let ((object (list 1)))
     (ok (wasm-value-equal object object))
     (ng (wasm-value-equal object (list 1)) "references by EQL")))
+
+;;; WebAssembly 3.0 slice 5 (wasm-protocol#34): v128 values, one unsigned integer.
+
+(deftest v128-values-convert
+  (ok (eql 0 (to-wasm-value 0 :v128)))
+  (ok (eql (1- (expt 2 128)) (to-wasm-value (1- (expt 2 128)) :v128)) "the unsigned range")
+  (ok (eql #x0F0E0D0C0B0A09080706050403020100
+           (to-wasm-value #x0F0E0D0C0B0A09080706050403020100 :v128)))
+  (ok (eql (1- (expt 2 128)) (to-wasm-value -1 :v128)) "negative in: taken modulo 2^128")
+  (ok (eql (expt 2 127) (to-wasm-value (- (expt 2 127)) :v128)) "down to -2^127")
+  (ok (eql 5 (to-wasm-value 5 (make-val-type :v128))) "a val-type works as the type")
+  (ok (eq :v128 (val-type-key (make-val-type :v128))))
+  (dolist (value (list (expt 2 128) (1- (- (expt 2 127))) 1.0 1/2 (f32 0) (f64 0) :null "0"))
+    (let ((c (caught (to-wasm-value value :v128))))
+      (ok (typep c 'wasm-value-error) (format nil "~S as v128" value))
+      (ok (and (typep c 'wasm-value-error)
+               (starts-with "type mismatch" (wasm-value-error-message c))
+               (eql value (wasm-value-error-value c)))))))
+
+(deftest v128-value-equality
+  (ok (wasm-value-equal (expt 2 127) (+ (expt 2 126) (expt 2 126))) "compared with =")
+  (ok (wasm-value-equal (1- (expt 2 128)) (to-wasm-value -1 :v128)))
+  (ng (wasm-value-equal (expt 2 127) (1+ (expt 2 127))))
+  (ng (wasm-value-equal 0 (f32 0)) "a v128 zero is not a float zero"))
 
 ;;; WebAssembly 3.0 slice 4 (wasm-protocol#33): tags and exception objects.
 
