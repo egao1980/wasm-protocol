@@ -64,6 +64,7 @@
                (:file "memory64")
                (:file "tail-call")
                (:file "typed-refs")
+               (:file "exceptions")
                (:file "spec-3")
                (:file "redefine")
                (:file "engine-package")

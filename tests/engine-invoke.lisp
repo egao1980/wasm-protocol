@@ -158,6 +158,16 @@
     (ok (typep c 'wasm-unreachable) "a trap of a nested call is not wrapped")
     (ng (typep c 'wasm-host-error))))
 
+(deftest exceptions-pass-through-host-functions
+  (let* ((tag (make-host-tag (list (make-val-type :i32))))
+         (instance (calls-instance :log (lambda (x) (throw-exception tag x))))
+         (c (caught (invoke instance "logged" '(5)))))
+    (ok (typep c 'wasm-exception) "a host function's wasm-exception reaches the caller as it is")
+    (ng (typep c 'wasm-host-error))
+    (when (typep c 'wasm-exception)
+      (ok (eq tag (wasm-exception-tag c)))
+      (ok (equal '(5) (wasm-exception-values c))))))
+
 (deftest traps-through-an-engine
   (let* ((module (module-of "(module
                      (func $f (export `f`) (param i32) (result i32)

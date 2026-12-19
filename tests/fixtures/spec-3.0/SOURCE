@@ -21,3 +21,8 @@ Slice 3 (#32, typed function references):
   br_on_null, br_on_non_null, br_table, call_ref, linking, local_init, ref,
   ref_as_non_null, ref_is_null, return_call_ref, table, unreached-valid (.wast),
   bulk-memory/table-sub.wast
+
+Slice 4 (#33, exceptions):
+  exceptions/throw.wast, exceptions/throw_ref.wast, exceptions/try_table.wast,
+  exports.wast, imports.wast, instance.wast
+  (exceptions/tag.wast waits for slice 6: its link-time typing tests use rec groups)

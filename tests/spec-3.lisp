@@ -4,8 +4,9 @@
 ;;; frozen wg-3.0 fixtures (tests/fixtures/spec-3.0/, the files of the slices
 ;;; shipped so far) through the same checks as the 2.0 suite.
 
-(defparameter *spec-3-file-count* 81
-  "Files in tests/fixtures/spec-3.0/ after slice 1 (multi-memory 41, memory64 25).")
+(defparameter *spec-3-file-count* 87
+  "Files in tests/fixtures/spec-3.0/ after slice 4 (multi-memory 41, memory64 25,
+tail calls 2, typed function references 13, exceptions 6).")
 
 (defun spec-3-files ()
   "The wg-3.0 fixture files; NIL (and a failing count) while the suite is unknown."

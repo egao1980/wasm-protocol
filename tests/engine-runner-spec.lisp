@@ -68,5 +68,5 @@
 
 (deftest runner-over-the-spec-3-suite
   (let ((files (ignore-errors (spec-fixture-files :suite :wg-3.0))))
-    (ok (= 81 (length files)) (format nil "~D wg-3.0 files" (length files)))
+    (ok (= 87 (length files)) (format nil "~D wg-3.0 files" (length files)))
     (check-runner-over files :skipped-count 0)))
