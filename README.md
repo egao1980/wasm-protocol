@@ -1,48 +1,283 @@
 # wasm-protocol
 
-WebAssembly modules as Common Lisp data, for [cl-stack](https://github.com/egao1980/cl-stack): a module model, the text format (WAT) with comments kept, the binary format, a validator, and the generic functions an engine implements. Nick: `stack-wasm`.
+WebAssembly modules as Common Lisp data. You can read the text format (WAT) into Lisp objects, print it back, read and write `.wasm` binaries, and check a module the way a WebAssembly runtime would before running it.
 
-**Status: alpha, 0.15.0.** Slices 1 to 6 of [cl-stack#946](https://github.com/egao1980/cl-stack/issues/946) work: the module model, the WAT reader and printer (WebAssembly 2.0 core) with comments kept, the binary reader and writer, the validator, the engine protocol with a `.wast` conformance runner, the debugger operations (running calls, frames, stops and restarts, stepping, interrupt, redefinition) and instance snapshots. WebAssembly 3.0 slice 1 is in: multiple memories, 64-bit memories and tables (memory64, table64), with the wg-3.0 spec files for them. Slice 2 too: tail calls (`return_call`, `return_call_indirect`). Slice 3: typed function references (`(ref null? $t)`, `call_ref`, `return_call_ref`, `ref.as_non_null`, `br_on_null`, `br_on_non_null`, table init expressions, non-null locals). Slice 4: exceptions (tags, `throw`, `throw_ref`, `try_table`, `exnref`, the `wasm-exception` condition, `assert_exception`). Slice 5: SIMD and relaxed SIMD (`v128`, every fixed-width and relaxed SIMD instruction, lane patterns and `either` in `.wast` results). Slice 6: garbage collection (struct and array types, packed fields, `rec` groups, `sub` / `final` and iso-recursive type equivalence, the `any` / `eq` / `i31` / `struct` / `array` / `none` / `nofunc` / `noextern` / `noexn` heap types, every `struct.*` / `array.*` / `i31.*` instruction, `ref.test`, `ref.cast`, `br_on_cast`, `ref.eq`, extern / any conversions, GC constant expressions, `gc-struct` / `gc-array` / `i31` values, `ref.host` and the GC result patterns in `.wast`). Canonical type identity (0.14.0): interned, `EQ`-comparable `canonical-type`s for defined types across modules, engines and threads (`module-type-identities`, `func-type-identity`, `canonical-subtype-p`, `heap-type-subtype-p`, `ref-value-matches-p`, `extern-type-identity`); the validator and linker use them, and linking computes each module's identities once. 0.15.0: `to-wasm-value` takes an optional type context, so a concrete reference type checks a value's kind (or identity); snapshots save a struct or array made by another module with this module's equivalent type. The first engine is [wasm-backend-lisp](https://github.com/egao1980/wasm-backend-lisp). Brief: [docs/capabilities/wasm.md](https://github.com/egao1980/cl-stack/blob/main/docs/capabilities/wasm.md). Claude does most of the typing here, I steer.
+It also defines the generic functions a WebAssembly engine implements: instantiate a module, call its functions, read its memory, and stop in a debugger when something goes wrong. This package does not run code itself. The engine is [wasm-backend-lisp](https://github.com/egao1980/wasm-backend-lisp), an interpreter written in Lisp.
+
+## Why it exists
+
+I want a WebAssembly session that behaves like a Lisp image. When a function fails, the call stops with its stack still there, I fix the function and carry on. When I'm done, the session saves as a plain `.wasm` file any runtime can load.
+
+There are three pieces:
+
+| Repo | What it is |
+|------|------------|
+| **wasm-protocol** (this one) | Modules as Lisp data: WAT and `.wasm` in and out, validation, the engine and debugger interface. |
+| [wasm-backend-lisp](https://github.com/egao1980/wasm-backend-lisp) | The interpreter. It keeps the call stack as plain data, so a trap stops in a live debugger and functions can be redefined mid-call. |
+| [repl-backend-wasm](https://github.com/egao1980/repl-backend-wasm) | A REPL where you type annotated WAT: definitions add to a live module, bare instructions run. |
+
+The goal behind all three is [cl-stack-micro](https://github.com/egao1980/cl-stack-micro#wat-mode), an LLM harness. In its WAT mode the model's replies are WAT, run in that REPL.
+
+## Status
+
+Alpha. Most of the code is written by AI agents (Claude) under my direction, and I review and steer. Expect API changes.
+
+What is covered, in text, binary and validation:
+
+- WebAssembly 2.0 core, all of it. It is checked against the 90 files of the official spec test suite (`wg-2.0`): every module reads, prints and reads back, every malformed and invalid case is refused with the spec's message.
+- These WebAssembly 3.0 features: multiple memories, 64-bit memories and tables, tail calls, typed function references, exceptions, SIMD and relaxed SIMD, garbage collection (structs, arrays, `i31`, recursive types, casts). Checked against the spec's `wg-3.0` test files for them.
+
+Not yet: extended constant expressions (a constant that reads other globals) and the rest of 3.0 outside that list ([#44](https://github.com/egao1980/wasm-protocol/issues/44)). The interpreter does not run the garbage collection instructions yet ([wasm-backend-lisp#12](https://github.com/egao1980/wasm-backend-lisp/issues/12)).
+
+## Install
+
+The package is published to the cl-stack registry. Name it in your system's `:depends-on` and run `cl-repo sync` in the project; `cl-repo install wasm-protocol` pulls it outside a project. Then:
 
 ```lisp
-(let ((m (stack-wasm:read-wat ";;@think 1
-(func $add (export \"add\") (param $a i32) (param $b i32) (result i32)
-  (i32.add (local.get $a) (local.get $b)))")))
-  (stack-wasm:write-wat m :style :flat)          ; :folded is the default
-  (stack-wasm:wasm-equal m (stack-wasm:read-wat (stack-wasm:write-wat m))))  ; => T
+(asdf:load-system "wasm-protocol")
 ```
 
-- `read-wat`: a whole module or bare fields; `read-wat-input`: what a REPL sends (fields or instructions, against an existing module); `read-wast`: spec test scripts.
-- `read-wat-input ... :module m :redefine t`: a field may redefine the module's field of the same name and class (it takes the old index); the third value is the `((new . old) ...)` alist for `validate-fields :replaces`.
-- `split-wat-input`: the top-level items of REPL input as `(kind start end)` (`:module`, `:field`, `:instruction`, or `:comment` for comments only), each with its leading comments, so a caller can cut mixed input (fields, then instructions) into runs.
-- Comments (`;;`, `(; ;)`) attach to the node they precede and print back. `$names` stay next to the resolved indices.
-- Errors: `wat-syntax-error` with line and column; restarts `skip-field` and `use-value` (for an unknown identifier).
-- `write-wasm` / `read-wasm`: standard `.wasm` octets, a stream or a file. `$names` go in the standard `name` section, comments in a `cl-stack.comments` custom section other runtimes ignore, so a saved module loads back with both. `module-binary-form` says what a save normalises (section order, implicit types).
-- Binary errors: `wasm-binary-error` with the octet offset; a bad `name` or comments section offers `skip-section`.
-- Validation (2.0 and the 3.0 slices, SIMD included): `validate-module` checks a module in the reference interpreter's order; `type-instructions` types a bare instruction sequence (results, the params it takes, whether its end is unreachable); `validate-fields` checks new or redefined fields against a module and re-checks the fields that use a redefinition whose type changed. Errors: `wasm-validation-error` with the field, its index, the instruction, a path and the expected and actual types; `skip-field` goes on with the next field, so a handler can collect every error.
-  ```lisp
-  (stack-wasm:type-instructions (stack-wasm:read-wat-input "i64.eqz i32.add"))
-  ;; => results (i32), params (i32 i64), NIL: a function [i32 i64] -> [i32]
-  ```
-- Checked against all 90 `test/core/*.wast` files of the spec suite at `wg-2.0` (round trip, folded and flat; 581 malformed cases). Binary: 2656 modules compared with the `wat` crate (`wasm-tools parse`), 719 malformed binaries rejected. Validation: 1477 of 1477 `assert_invalid` modules refused with the spec's message, 1243 of 1243 valid modules pass (text and binary).
-- Engine protocol (slice 4): `instantiate` a module with imports (host functions from `make-host-function`), `invoke` an export with Lisp values (results as a list; integers in, signed integers out; floats as `wasm-float` bit patterns, so NaN payloads survive on every Lisp), read and write memories, globals and tables. Traps are conditions under `wasm-trap`, one class per kind, signalled before the stack unwinds; link errors (`wasm-link-error`, restart `use-value`), host errors (`wasm-host-error`, cause kept), stack depth and fuel bounds. Engines report capabilities (`:fuel`, `:live-frames`, `:step`, `:redefine`, `:snapshot`, …); a missing one signals `wasm-not-supported`.
-- Debugger protocol (slice 5; engines implement the operations, the protocol does the checks):
-  - Calls: `wasm-call` (`call-engine`, `call-fuel`, `call-max-depth`, `call-depth`), `*current-call*`, `engine-calls`, `call-frames` (`:live-frames`).
-  - Frames: `wasm-frame` (`frame-instance`, `frame-function`, `frame-func`, `frame-instruction`, `frame-path`, `frame-locals`, `frame-operands`, `frame-live-p`, …); `frame-local` by index or name (setf converts), `frame-local-names` / `-types`, `frame-description` (as a trap says where), `eval-in-frame` (WAT or nodes, typed with the frame's locals).
-  - Stops: `wasm-stop` mixin (`wasm-stop-call`) on traps, host errors and breaks; `wasm-interrupted`; `wasm-break` (not an error): `wasm-stepped`, `wasm-breakpoint-reached`.
-  - Restarts: `retry-instruction` (host functions too), `restart-frame`, `return-from-frame` (values converted), `step-into` / `-over` / `-out`; `control-error` without one.
-  - Stepping, breakpoints, interrupt: `invoke :step t`, `step-call`, `wasm-breakpoint`, `add-breakpoint` / `remove-breakpoint` / `engine-breakpoints` (`:step`); `interrupt-call` (`:interrupt`).
-  - Redefinition: `redefine-fields` on a live instance (`:redefine`): refuses imports, starts and type changes, validates, hands the engine a fresh merged module.
-  - Type space (#18): `module-type-space`, the type section `write-wasm` writes; `read-wat-input :func` resolves local ids, `type-instructions :locals`.
-- Snapshots (slice 6, `:snapshot`): `snapshot-instance` turns an idle instance into a standard 2.0 `wasm-module` holding its state (mutable globals as constants, memory and table sizes, contents as appended active segments, start dropped); `write-wasm` saves it and any runtime loads it. Engines add `segment-dropped-p`. A running call refuses (`wasm-call-running`); a value with no constant form signals `wasm-snapshot-value-error` (restart `use-null`).
-- `wasm-protocol/conformance`: `run-wast` runs a spec `.wast` script against any engine and reports passed / total per kind of assertion with every failure; the `spectest` host module is built in; `spec-fixture-files` lists the frozen `wg-2.0` suite and (`:suite :wg-3.0`) the `wg-3.0` files of the slices done so far, shipped with the package. `assert_malformed` / `assert_invalid` need no engine: on `wg-2.0`, 1283 of 1283 and 1472 of 1472 pass; the 22 commands WebAssembly 3.0 changed are skipped with a reason (`spec-superseded-commands`).
+The package is `wasm-protocol`, nickname `stack-wasm`. The examples below use the nickname.
 
-Why: a WebAssembly session behind [repl-protocol](https://github.com/egao1980/repl-protocol), with an interpreter written in Lisp, so a trap stops with the stack live and a session saves as a plain `.wasm` file other runtimes load.
+## A first example
 
-| System | What |
-|--------|------|
-| `wasm-protocol` | Module model, WAT reader and printer, binary reader and writer, validator, engine generic functions. |
-| `wasm-protocol/conformance` | Runs spec `.wast` scripts against an engine; `spectest` host module. |
+WAT is the text form of WebAssembly: s-expressions, so it reads naturally to a Lisp programmer. `read-wat` turns it into a module object. Comments are kept with the node they precede.
+
+```lisp
+(defvar *m* (stack-wasm:read-wat "(module
+  ;; adds two numbers
+  (func $add (export \"add\") (param $a i32) (param $b i32) (result i32)
+    (i32.add (local.get $a) (local.get $b))))"))
+```
+
+`write-wat` prints it back. The default style is folded (nested expressions); `:flat` gives one instruction per line. The inline export becomes its own field.
+
+```lisp
+(princ (stack-wasm:write-wat *m* :style :flat))
+```
+
+```wat
+(module
+  ;; adds two numbers
+  (func $add (param $a i32) (param $b i32) (result i32)
+    local.get $a
+    local.get $b
+    i32.add
+  )
+  (export "add" (func $add))
+)
+```
+
+`validate-module` checks it the way a runtime does before running it. It returns the module, or signals an error.
+
+```lisp
+(stack-wasm:validate-module *m*)   ; => #<WASM-PROTOCOL:WASM-MODULE {…}>
+```
+
+## Read and write `.wasm`
+
+`write-wasm` gives the standard binary. With no `:stream` it returns the octets; with a pathname it writes the file. `$names` go into the standard `name` section and comments into a custom section that other runtimes skip, so both come back when you read the file again.
+
+```lisp
+(stack-wasm:write-wasm *m* :stream #p"add.wasm")
+(princ (stack-wasm:write-wat (stack-wasm:read-wasm #p"add.wasm")))
+```
+
+```wat
+(module
+  (type (func (param i32) (param i32) (result i32)))
+  ;; adds two numbers
+  (func $add (type 0) (param $a i32) (param $b i32) (result i32)
+    (i32.add
+      (local.get $a)
+      (local.get $b)
+    )
+  )
+  (export "add" (func $add))
+)
+```
+
+The binary format needs an explicit type section, so the module that comes back has one. `module-binary-form` gives that same form of the original, and the two compare equal:
+
+```lisp
+(stack-wasm:wasm-equal (stack-wasm:read-wasm (stack-wasm:write-wasm *m*))
+                       (stack-wasm:module-binary-form *m*))   ; => T
+```
+
+The file runs anywhere. With Node: `WebAssembly.instantiate(fs.readFileSync("add.wasm"))`, then `exports.add(2, 3)` gives `5`.
+
+## Errors and restarts
+
+Errors are Lisp conditions, and most come with a restart: a named way to carry on that a handler can pick. Malformed text gives `wat-syntax-error` with the line and column:
+
+```lisp
+(handler-case (stack-wasm:read-wat "(module
+  (func $f (result i32)
+    (i32.const 1)
+  ")
+  (stack-wasm:wat-syntax-error (e) (princ-to-string e)))
+;; => "WAT syntax error at line 2, column 3: unclosed parenthesis"
+```
+
+An unknown name offers `use-value`. Here a typo `$ad` is fixed by pointing it at function 0:
+
+```lisp
+(handler-bind ((stack-wasm:wat-syntax-error
+                 (lambda (e)
+                   (format t "~a~%" e)
+                   (invoke-restart 'use-value 0))))
+  (stack-wasm:read-wat "(module
+  (func $add (param i32 i32) (result i32) (i32.add (local.get 0) (local.get 1)))
+  (func $twice (param i32) (result i32) (call $ad (local.get 0) (local.get 0))))"))
+;; prints: WAT syntax error at line 3, column 47: unknown func $ad
+;; the module comes back with `call $add` in $twice
+```
+
+A validation error names the function, the instruction and the types. The `skip-field` restart goes on with the next field, so a handler can collect every error in one pass:
+
+```lisp
+(let ((errors '()))
+  (handler-bind ((stack-wasm:wasm-validation-error
+                   (lambda (e)
+                     (push (princ-to-string e) errors)
+                     (invoke-restart 'stack-wasm:skip-field))))
+    (stack-wasm:validate-module (stack-wasm:read-wat "(module
+  (func $one (result i32) (i64.const 1))
+  (func $two (result i32) (i32.const 2))
+  (func $three (result i32) (call $two) (f32.const 3)))")))
+  (nreverse errors))
+;; => ("func 0 $one (body 1): type mismatch: expected [i32], got [i64]"
+;;     "func 2 $three (body 2): type mismatch: expected [i32], got [i32 f32]")
+```
+
+## REPL input
+
+A REPL sends pieces of a module: a new function, or a few bare instructions. `read-wat-input` reads those against an existing module, and `type-instructions` works out what a bare sequence needs and gives. Here `i64.eqz i32.add` takes an `i32` and an `i64` and leaves one `i32`:
+
+```lisp
+(multiple-value-bind (results params)
+    (stack-wasm:type-instructions (stack-wasm:read-wat-input "i64.eqz i32.add"))
+  (list (mapcar #'stack-wasm:num-type-kind results)
+        (mapcar #'stack-wasm:num-type-kind params)))
+;; => ((:I32) (:I32 :I64))
+```
+
+`split-wat-input` cuts mixed input into its top-level items, and `read-wat-input … :redefine t` reads a field that replaces one of the same name. [repl-backend-wasm](https://github.com/egao1980/repl-backend-wasm) is built on these.
+
+## Same type, two modules
+
+When two modules define the same type, linking and casts treat them as one. `module-type-identities` gives each type of a module an interned identity, so equal types are `EQ` across modules, engines and threads:
+
+```lisp
+(let ((a (stack-wasm:read-wat "(module (type $point (struct (field i32) (field i32))))"))
+      (b (stack-wasm:read-wat "(module (type $p (struct (field i32) (field i32))))")))
+  (eq (aref (stack-wasm:module-type-identities a) 0)
+      (aref (stack-wasm:module-type-identities b) 0)))
+;; => T
+```
+
+## Run the spec tests on an engine
+
+`wasm-protocol/conformance` runs official `.wast` spec scripts against any engine. The frozen spec suites ship with the package.
+
+```lisp
+(asdf:load-system "wasm-protocol/conformance")
+(asdf:load-system "wasm-backend-lisp")
+
+(let ((file (find "i32.wast" (wasm-protocol/conformance:spec-fixture-files)
+                  :key #'file-namestring :test #'string=)))
+  (wasm-protocol/conformance:wast-report-summary
+   (wasm-protocol/conformance:run-wast file (make-instance 'wasm-backend-lisp:lisp-engine))))
+;; => "i32.wast: module 1/1, assert_return 364/364, assert_trap 10/10, assert_invalid 83/83, assert_malformed 2/2"
+```
+
+`(spec-fixture-files)` lists the 90 `wg-2.0` files, `(spec-fixture-files :suite :wg-3.0)` the 175 `wg-3.0` files for the 3.0 features above. `run-wast-files` runs a list of them.
+
+## Reference
+
+Short lists by task. The full contract, with every accessor and the exact rules, is the brief: [cl-stack `docs/capabilities/wasm.md`](https://github.com/egao1980/cl-stack/blob/main/docs/capabilities/wasm.md).
+
+### Text, binary, validation
+
+| Function | What it does |
+|----------|--------------|
+| `read-wat` | A whole module, or bare fields, from WAT text. |
+| `write-wat` | Print a module or node as WAT, `:style :folded` (default) or `:flat`. |
+| `read-wat-input` | REPL input (fields or instructions) against an existing module. |
+| `split-wat-input` | The top-level items of REPL input as `(kind start end)`. |
+| `read-wast` | A `.wast` spec test script. |
+| `read-wasm` / `write-wasm` | The binary format: octets, a stream or a file. |
+| `module-binary-form` | What a module looks like after a save and load. |
+| `wasm-equal` | Structural equality of modules and nodes. |
+| `validate-module` | Check a whole module. |
+| `validate-fields` | Check new or redefined fields against a module. |
+| `type-instructions` | The types a bare instruction sequence takes and gives. |
+| `module-type-identities`, `func-type-identity` | Interned identities of types: the same type in two modules is `EQ`. |
+| `canonical-subtype-p`, `heap-type-subtype-p` | Subtyping between types, by identity. |
+
+### Engines
+
+An engine is any class that implements these. [wasm-backend-lisp](https://github.com/egao1980/wasm-backend-lisp) is the one that exists.
+
+| Function | What it does |
+|----------|--------------|
+| `instantiate` | Make a running instance of a module, with imports. |
+| `make-host-function` | A Lisp function a module can import. |
+| `invoke` | Call an exported function with Lisp values; results come back as a list. `:fuel` and `:max-depth` bound the call. |
+| `instance-export`, `instance-exports` | Look up what an instance exports. |
+| `global-value`, `memory-read`, `memory-write`, `memory-grow`, `table-ref`, `table-grow` | Read and change an instance's state from Lisp. |
+| `engine-capabilities` | What the engine can do: `:fuel`, `:live-frames`, `:step`, `:interrupt`, `:redefine`, `:snapshot`. |
+| `snapshot-instance` | An idle instance as a plain module holding its current state, ready for `write-wasm`. |
+
+Fuel is a budget of instructions: a call that runs out stops with `wasm-fuel-exhausted`.
+
+### Debugger
+
+A trap is WebAssembly's runtime error (divide by zero, out-of-bounds memory). The engine signals it as a Lisp condition before the stack unwinds, so a handler sees the live call.
+
+| Function | What it does |
+|----------|--------------|
+| `call-frames` | The frames of a stopped call, innermost first. |
+| `frame-description`, `frame-locals`, `frame-local`, `frame-operands` | Where a frame is and what it holds. |
+| `eval-in-frame` | Run WAT in a frame, with its locals. |
+| `redefine-fields` | Replace or add functions and globals on a live instance. |
+| `step-call`, `invoke … :step t` | Run a call one instruction at a time. |
+| `add-breakpoint`, `remove-breakpoint` | Stop at a function or an instruction. |
+| `interrupt-call` | Stop a running call from another thread. |
+
+### Conditions and restarts
+
+| Condition | When |
+|-----------|------|
+| `wat-syntax-error` | Bad WAT text; has line and column. |
+| `wasm-binary-error` | Bad `.wasm` octets; has the offset. |
+| `wasm-validation-error` | A module that does not type-check. |
+| `wasm-link-error` | An import is missing or has the wrong type. |
+| `wasm-trap` | A runtime error; one subclass per kind, such as `wasm-integer-divide-by-zero`. |
+| `wasm-exception` | A WebAssembly exception that reached Lisp. |
+| `wasm-host-error` | A Lisp error inside a host function; the original is its cause. |
+| `wasm-exhaustion` | Out of fuel or out of stack. |
+| `wasm-not-supported` | The engine lacks a capability. |
+
+| Restart | What it does |
+|---------|--------------|
+| `use-value` | Use a value you supply: a name's index, a trapped instruction's result, a missing import. |
+| `skip-field`, `skip-section` | Leave out a bad field or custom section and go on. |
+| `retry-instruction` | Run the trapped instruction again, after you fixed what it needed. |
+| `restart-frame` | Run a frame again from its start, with any redefinition in place. |
+| `return-from-frame` | Return values of your choice from a frame. |
+| `step-into`, `step-over`, `step-out` | Carry on while stepping. |
+| `use-null` | Save a snapshot with null where a value cannot be written. |
+
+## Tests
+
+```bash
+cl-repo test
+```
+
+runs `wasm-protocol/tests`: the spec suites, binary round trips, validation messages and the engine protocol's own checks.
+
+Demos: [cl-stack-demos `harness/wasm`](https://github.com/egao1980/cl-stack-demos/tree/main/harness/wasm) walks through all of this with output, and [`harness/micro`](https://github.com/egao1980/cl-stack-demos/tree/main/harness/micro) shows the WAT mode of cl-stack-micro.
 
 ## License
 
