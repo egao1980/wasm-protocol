@@ -178,6 +178,56 @@ type\"."
         (unless (and (integerp n) (< -1 n bound))
           (invalid ctx "unknown type" insn))))))
 
+(defun comp-matches-p (sub super types)
+  "Composite type SUB is below SUPER (both in TYPES): the same kind; functions
+contravariant in params and covariant in results; structs by width and depth;
+arrays by their element."
+  (typecase sub
+    (func-type
+     (and (typep super 'func-type)
+          (val-types-match-p (mapcar #'cdr (func-type-params super))
+                             (mapcar #'cdr (func-type-params sub)) types)
+          (val-types-match-p (func-type-results sub) (func-type-results super) types)))
+    (struct-type
+     (and (typep super 'struct-type)
+          (<= (length (struct-type-fields super)) (length (struct-type-fields sub)))
+          (every (lambda (a b) (field-matches-p a b types))
+                 (struct-type-fields sub) (struct-type-fields super))))
+    (array-type
+     (and (typep super 'array-type)
+          (field-matches-p (array-type-field sub) (array-type-field super) types)))))
+
+(defun check-type-def (ctx def)
+  "Type definition DEF: its type indices below the end of its rec group, at
+most one supertype, defined before it, not final, and matched by DEF."
+  (let* ((types (ctx-types ctx))
+         (n (position def types)))
+    (multiple-value-bind (start size) (if n (type-group-bounds types n) (values 0 (length types)))
+      (let ((bound (+ start size))
+            (comp (type-def-type def)))
+        (flet ((vt (type) (check-heap-type ctx type nil bound))
+               (field (f)
+                 (let ((storage (field-type-storage f)))
+                   (unless (keywordp storage) (check-heap-type ctx storage nil bound)))))
+          (typecase comp
+            (func-type (dolist (p (func-type-params comp)) (vt (cdr p)))
+                       (dolist (r (func-type-results comp)) (vt r)))
+            (struct-type (mapc #'field (struct-type-fields comp)))
+            (array-type (field (array-type-field comp)))))
+        (let ((supers (type-def-supertypes def)))
+          (when (rest supers)
+            (invalid ctx "multiple supertypes" nil))
+          (when (and n supers)
+            (let ((m (idx-value (first supers))))
+              (unless (and (integerp m) (< -1 m n))
+                (invalid ctx "unknown type" nil))
+              (let ((super (aref types m)))
+                (when (type-def-final super)
+                  (invalid ctx (format nil "sub type ~D has final super type ~D" n m) nil))
+                (unless (comp-matches-p comp (type-def-type super) types)
+                  (invalid ctx (format nil "sub type ~D does not match super type ~D" n m)
+                           nil))))))))))
+
 (defun check-field-types (ctx field mode)
   "Every value type FIELD writes names a known type (3.0: type indices in heap
 types). Checked before anything else, as the reference interpreter checks types
@@ -196,16 +246,20 @@ when it reads them. A type definition sees the types before it and itself."
                    (:select (dolist (type (first args)) (vt type insn)))
                    (:ref.null (when args (vt (first args) insn)))
                    ((:call_ref :return_call_ref) (vt (make-instance 'ref-type :heap-type (first args)) insn))
+                   ((:ref.test :ref.cast) (vt (first args) insn))
+                   ((:br_on_cast :br_on_cast_fail) (vt (second args) insn) (vt (third args) insn))
+                   ((:struct.new :struct.new_default :struct.get :struct.get_s :struct.get_u :struct.set
+                     :array.new :array.new_default :array.new_fixed :array.new_data :array.new_elem
+                     :array.get :array.get_s :array.get_u :array.set :array.fill :array.init_data
+                     :array.init_elem)
+                    (vt (first args) insn))
+                   (:array.copy (vt (first args) insn) (vt (second args) insn))
                    ((:call_indirect :return_call_indirect) (use (second args) insn))))
                (walk (instruction-body insn))
                (walk (instruction-else insn)))))
     (typecase field
-      (type-def
-       (let* ((sig (type-def-type field))
-              (n (position field (ctx-types ctx)))
-              (bound (if n (1+ n) (length (ctx-types ctx)))))
-         (dolist (p (func-type-params sig)) (check-heap-type ctx (cdr p) nil bound))
-         (dolist (r (func-type-results sig)) (check-heap-type ctx r nil bound))))
+      (type-def (check-type-def ctx field))
+      (rec-group (dolist (def (rec-group-types field)) (check-type-def ctx def)))
       (wasm-import
        (let ((desc (import-desc field)))
          (etypecase desc
@@ -263,10 +317,10 @@ when it reads them. A type definition sees the types before it and itself."
 
 (defun validate-module (module)
   "Validate MODULE (WebAssembly 2.0, plus the 3.0 multiple memories, memory64,
-table64, tail calls, typed function references, exceptions and SIMD with relaxed
-SIMD). Returns MODULE, or signals WASM-VALIDATION-ERROR for the first error, in
-the reference interpreter's order. A handler that invokes SKIP-FIELD goes on
-with the next field."
+table64, tail calls, typed function references, exceptions, SIMD with relaxed
+SIMD and garbage collection). Returns MODULE, or signals WASM-VALIDATION-ERROR
+for the first error, in the reference interpreter's order. A handler that
+invokes SKIP-FIELD goes on with the next field."
   (check-type module wasm-module)
   (let ((fields (module-fields module))
         (*type-key-cache* (make-hash-table :test 'equal)))
@@ -319,7 +373,9 @@ RESULTS, a branch to the outermost label or a return is an error."
     (if index
         (let ((types (ctx-space ctx :type))
               (n (idx-value index)))
-          (and (< -1 n (length types)) (def-sig (type-def-type (svref types n)))))
+          (and (< -1 n (length types))
+               (typep (type-def-type (svref types n)) 'func-type)
+               (def-sig (type-def-type (svref types n)))))
         (type-use-sig ctx use nil))))
 
 (defun limits-equal-p (a b)
@@ -347,8 +403,9 @@ types are read in its own context."
         (tag (let ((a (type-use-sig new-ctx (tag-type-use new) nil))
                    (b (type-use-sig old-ctx (tag-type-use old) nil)))
                (not (func-types-equivalent-across-p a mine b theirs))))
-        (type-def (not (func-types-equivalent-across-p (def-sig (type-def-type new)) mine
-                                                       (def-sig (type-def-type old)) theirs)))
+        (type-def (let ((n (position new mine))
+                        (m (and theirs (position old theirs))))
+                    (not (and n m (equal (type-key mine n) (type-key theirs m))))))
         (t nil)))))
 
 (defun field-references (field)
@@ -385,7 +442,11 @@ its instructions, its type uses and its own references."
                      (:memory-init (add :memory (first args)) (add :data (second args)))
                      (:call-indirect (add :table (first args)) (use (second args)))
                      (:table-copy (add :table (first args)) (add :table (second args)))
-                     (:table-init (add :table (first args)) (add :elem (second args))))))))
+                     (:table-init (add :table (first args)) (add :elem (second args)))
+                     ((:type-field :type-n) (add :type (first args)))
+                     (:type-data (add :type (first args)) (add :data (second args)))
+                     (:type-elem (add :type (first args)) (add :elem (second args)))
+                     (:type-type (add :type (first args)) (add :type (second args))))))))
       (typecase field
         (func (use (func-type-use field)) (walk (func-body field)))
         (wasm-import (case (import-kind field)

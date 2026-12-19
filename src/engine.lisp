@@ -149,7 +149,34 @@ WANTED has a max, PROVIDED has one and it is not larger."
         (let* ((index (idx-value (type-use-index use)))
                (def (nth index (module-types module)))
                (type (and def (type-def-type def))))
-          (cons (mapcar #'cdr (func-type-params type)) (func-type-results type))))))
+          (if (typep type 'func-type)
+              (cons (mapcar #'cdr (func-type-params type)) (func-type-results type))
+              (cons nil nil))))))
+
+(defun import-type-index (import)
+  "The type index IMPORT's func or tag declares with (type x), or NIL."
+  (let* ((desc (import-desc import))
+         (use (typecase desc
+                (func (func-type-use desc))
+                (tag (tag-type-use desc)))))
+    (and use (type-use-index use) (idx-value (type-use-index use)))))
+
+(defun func-type-matches-p (import module have context relation)
+  "The function type HAVE (of CONTEXT) matches IMPORT's of MODULE. When both are
+defined types (HAVE one of CONTEXT's type definitions), by their defined types:
+RELATION :subtype or :equivalent; else structurally."
+  (let* ((mine (import-type-index import))
+         (their-types (and context (context-types context)))
+         (theirs (and their-types (position have their-types :key #'type-def-type :test #'eq))))
+    (if (and mine theirs)
+        (let ((my-types (context-types module)))
+          (ecase relation
+            (:subtype (concrete-subtype-p theirs their-types mine my-types))
+            (:equivalent (let ((a (type-key their-types theirs)))
+                           (and (consp a) (equal a (type-key my-types mine)))))))
+        (func-types-equivalent-across-p
+         (import-func-signature import module) module
+         (cons (mapcar #'cdr (func-type-params have)) (func-type-results have)) context))))
 
 (defun extern-matches-p (import extern module &optional context)
   "EXTERN matches IMPORT of MODULE. CONTEXT is the type context of EXTERN's type
@@ -161,20 +188,14 @@ same type."
        (let ((desc (import-desc import))
              (have (extern-type extern)))
          (ecase (import-kind import)
-           (:func
-            (func-types-equivalent-across-p
-             (import-func-signature import module) module
-             (cons (mapcar #'cdr (func-type-params have)) (func-type-results have)) context))
+           (:func (func-type-matches-p import module have context :subtype))
            (:table
             (and (same-types-across-p (list (table-ref-type desc)) module
                                       (list (table-ref-type have)) context)
                  (limits-match-p (table-limits have) (table-limits desc))))
            (:memory
             (limits-match-p (memory-limits have) (memory-limits desc)))
-           (:tag
-            (func-types-equivalent-across-p
-             (import-func-signature import module) module
-             (cons (mapcar #'cdr (func-type-params have)) (func-type-results have)) context))
+           (:tag (func-type-matches-p import module have context :equivalent))
            (:global
             (and (eq (not (global-mutable desc)) (not (global-mutable have)))
                  (if (global-mutable desc)

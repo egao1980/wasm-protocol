@@ -59,8 +59,9 @@ the initarg is the keyword named like SLOT."
 (define-node ref-type (val-type)
   ((nullable ref-type-nullable t)
    (heap-type ref-type-heap-type))
-  "A reference type: NULLABLE flag and HEAP-TYPE: :func, :extern, :exn, or an idx
-(a type index as written, name kept).")
+  "A reference type: NULLABLE flag and HEAP-TYPE: one of the abstract heap types
+:func :extern :exn :any :eq :i31 :struct :array :none :nofunc :noextern :noexn,
+or an idx (a type index as written, name kept).")
 
 (defun make-val-type (designator)
   "The value type named by DESIGNATOR: :i32 :i64 :f32 :f64 :v128 :funcref
@@ -101,12 +102,42 @@ the initarg is the keyword named like SLOT."
    (fields module-fields))
   "A module: optional NAME and its FIELDS in source order.")
 
-(define-node type-def (wasm-node)
-  ((name type-def-name)
-   (sig type-def-type)
-   (final type-def-final t)
-   (supertypes type-def-supertypes))
-  "A type definition.")
+(defclass type-def (wasm-node)
+  ((name :initarg :name :reader type-def-name :initform nil)
+   (sig :initarg :sig :reader type-def-type :initform nil)
+   (final :initarg :final :reader type-def-final :initform t)
+   (supertypes :initarg :supertypes :reader type-def-supertypes :initform nil)
+   ;; Not a node slot (no equality, no copy): the rec-group holding this type.
+   (group :initform nil :accessor type-def-group))
+  (:documentation "A type definition. TYPE (initarg :sig) is a func-type, struct-type or
+array-type; FINAL is T for a plain (type ...) and (sub final ...), NIL for
+(sub ...); SUPERTYPES a list of idx (at most one in a valid module)."))
+
+(defmethod node-slots append ((object type-def)) '(name sig final supertypes))
+
+(define-node field-type (model-object)
+  ((name field-type-name)
+   (storage field-type-storage)
+   (mutable field-type-mutable))
+  "A field of a struct or the element of an array: NAME a string or NIL,
+STORAGE a val-type or :i8 / :i16 (packed), MUTABLE T or NIL.")
+
+(define-node struct-type (model-object)
+  ((fields struct-type-fields))
+  "A struct composite type: FIELDS a list of field-type.")
+
+(define-node array-type (model-object)
+  ((field array-type-field))
+  "An array composite type: FIELD one field-type.")
+
+(define-node rec-group (wasm-node)
+  ((types rec-group-types))
+  "A written (rec ...): TYPES its type-def nodes, in index order.")
+
+(defmethod initialize-instance :after ((group rec-group) &key)
+  (dolist (def (rec-group-types group))
+    (when (typep def 'type-def)
+      (setf (type-def-group def) group))))
 
 (define-node func (wasm-node)
   ((name func-name)
@@ -216,7 +247,15 @@ the initarg is the keyword named like SLOT."
 (defun fields-of-type (module type)
   (remove-if-not (lambda (field) (typep field type)) (module-fields module)))
 
-(defun module-types (module) (fields-of-type module 'type-def))
+(defun type-defs-of (fields)
+  "Every type-def of FIELDS in index order, rec groups flattened."
+  (loop for f in fields
+        if (typep f 'type-def) collect f
+        else if (typep f 'rec-group) append (rec-group-types f)))
+
+(defun module-types (module)
+  "Every type-def of MODULE in index order, rec groups flattened."
+  (type-defs-of (module-fields module)))
 (defun module-imports (module) (fields-of-type module 'wasm-import))
 (defun module-funcs (module) (fields-of-type module 'func))
 (defun module-tables (module) (fields-of-type module 'table))

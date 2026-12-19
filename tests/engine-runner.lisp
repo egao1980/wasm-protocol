@@ -148,6 +148,47 @@
     (ok (equal '(6 7 9 11 13) (mapcar #'wast-failure-line (wast-report-failures report)))
         "an arithmetic NaN is not canonical, a signalling NaN not arithmetic, a wrong lane, no alternative")))
 
+;;; WebAssembly 3.0 slice 6 (wasm-protocol#35): GC result patterns and host
+;;; references. (ref.host N) is the host object N as an anyref (any.convert_extern
+;;; of (ref.extern N): the same Lisp object N); (ref.i31) / (ref.struct) /
+;;; (ref.array) / (ref.eq) match any non-null reference of that kind;
+;;; (ref.extern) with no number any non-null externref.
+
+(defparameter *gc-script*
+  "(module (import `extra` `i31` (func $i (result i31ref)))
+        (import `extra` `obj` (func $o (result externref)))
+  (func (export `id`) (param anyref) (result anyref) (local.get 0))
+  (func (export `i31`) (result i31ref) (call $i))
+  (func (export `ext`) (result externref) (call $o))
+  (func (export `null`) (result externref) (ref.null extern)))
+(assert_return (invoke `id` (ref.host 1)) (ref.host 1))
+(assert_return (invoke `id` (ref.host 1)) (ref.host 2))
+(assert_return (invoke `id` (ref.null any)) (ref.null))
+(assert_return (invoke `id` (ref.null any)) (ref.null any))
+(assert_return (invoke `i31`) (ref.i31))
+(assert_return (invoke `i31`) (ref.eq))
+(assert_return (invoke `i31`) (ref.struct))
+(assert_return (invoke `i31`) (ref.array))
+(assert_return (invoke `ext`) (ref.extern))
+(assert_return (invoke `null`) (ref.extern))
+(assert_return (invoke `id` (ref.host 1)) (ref.i31))
+(assert_return (invoke `i31`) (ref.null))"
+  "Lines 7-18, one command each; 8, 13, 14, 16, 17 and 18 fail.")
+
+(deftest runner-gc-patterns-and-host-references
+  (let* ((i31 (gc-ref-type :i31))
+         (provider (inst "(module (import `h` `i31` (func $i (result i31ref)))
+                                  (import `h` `obj` (func $o (result externref)))
+                                  (export `i31` (func $i)) (export `obj` (func $o)))"
+                         :imports `(("h" . (("i31" . ,(host '() (list i31) (lambda () (make-i31 3))))
+                                            ("obj" . ,(host '() '(:externref) (lambda () (list :thing)))))))))
+         (report (run-wast (w *gc-script*) (runner-engine) :registry `(("extra" . ,provider)))))
+    (ok (eql 1 (wast-report-passed report :module)))
+    (ok (eql 12 (wast-report-total report :assert-return)))
+    (ok (eql 6 (wast-report-passed report :assert-return)))
+    (ok (equal '(8 13 14 16 17 18) (mapcar #'wast-failure-line (wast-report-failures report)))
+        "another host object, an i31 is no struct or array, null is no (ref.extern), a host object no i31, an i31 not null")))
+
 (deftest runner-files
   (let ((reports (run-wast-files (list (engine-fixture "all-kinds.wast")
                                        (engine-fixture "second.wast"))

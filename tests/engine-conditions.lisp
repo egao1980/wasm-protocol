@@ -134,3 +134,44 @@
   (let ((c (make-condition 'wasm-exception
                            :object (make-exception-object (make-host-tag '()) '()))))
     (ok (starts-with "uncaught exception" (princ-to-string c)) "where is optional")))
+
+;;; WebAssembly 3.0 slice 6 (wasm-protocol#35): GC traps.
+
+(defparameter *gc-trap-classes*
+  '((wasm-cast-failure wasm-trap "cast failure")
+    (wasm-array-out-of-bounds wasm-out-of-bounds "out of bounds array access"))
+  "(class parent default-message) of the GC trap classes.")
+
+(defparameter *gc-null-messages*
+  '("null structure reference" "null array reference" "null i31 reference")
+  "The spec's texts for a null operand of struct, array and i31 instructions:
+wasm-null-reference with :message.")
+
+(deftest gc-trap-classes
+  (dolist (row *gc-trap-classes*)
+    (ok (subtypep (first row) (second row)) (format nil "~(~A~) under ~(~A~)" (first row) (second row)))
+    (ok (subtypep (first row) 'wasm-trap))
+    (let ((c (ignore-errors (make-condition (first row)))))
+      (ok (and c (equal (third row) (wasm-trap-message c))) (format nil "~(~A~): ~S" (first row) (third row)))
+      (ok (and c (starts-with (third row) (princ-to-string c))))))
+  (ng (subtypep 'wasm-cast-failure 'wasm-out-of-bounds))
+  (ng (subtypep 'wasm-array-out-of-bounds 'wasm-memory-out-of-bounds))
+  (dolist (text *gc-null-messages*)
+    (let ((c (make-condition 'wasm-null-reference :message text)))
+      (ok (equal text (wasm-trap-message c)))
+      (ok (starts-with text (princ-to-string c))))))
+
+(deftest spec-3-trap-texts-are-message-prefixes
+  (let ((texts '()))
+    (dolist (path (spec-fixture-files :suite :wg-3.0))
+      (dolist (command (read-wast path))
+        (when (member (wast-command-kind command) '(:assert-trap :assert-exhaustion))
+          (pushnew (wast-command-message command) texts :test #'string=))))
+    (ok (member "cast failure" texts :test #'string=) "the GC files are read")
+    (dolist (text texts)
+      (ok (or (find-if (lambda (row)
+                         (starts-with text (wasm-trap-message
+                                            (make-condition (first row) :element 2))))
+                       (append *trap-classes* *gc-trap-classes*))
+              (find-if (lambda (message) (starts-with text message)) *gc-null-messages*))
+          (format nil "some trap class's message starts with ~S" text)))))

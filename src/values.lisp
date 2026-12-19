@@ -35,6 +35,51 @@ engines make one with MAKE-HOST-TAG; engines may subclass it."))
 payload as wasm values for the tag's params (as INVOKE gives them). Compared with
 EQ. Made with MAKE-EXCEPTION-OBJECT."))
 
+(defstruct (gc-struct (:constructor nil) (:copier nil))
+  "Abstract: a struct (3.0 GC), a structref value compared with EQ. Engines
+include it in their struct representation and implement GC-STRUCT-TYPE and
+GC-STRUCT-FIELD.")
+
+(defstruct (gc-array (:constructor nil) (:copier nil))
+  "Abstract: an array (3.0 GC), an arrayref value compared with EQ. Engines
+include it and implement GC-ARRAY-TYPE, GC-ARRAY-LENGTH and GC-ARRAY-ELEMENT.")
+
+(defstruct (i31 (:constructor %make-i31 (bits)) (:copier nil))
+  "An i31ref value: a 31-bit integer. Two are WASM-VALUE-EQUAL when their bits
+are."
+  (bits 0 :type (unsigned-byte 31) :read-only t))
+
+(defun make-i31 (integer)
+  "The i31 of INTEGER modulo 2^31 (ref.i31)."
+  (check-type integer integer)
+  (%make-i31 (ldb (byte 31 0) integer)))
+
+(defun i31-value (i31)
+  "The signed 31-bit value of I31 (i31.get_s); its unsigned one is (LDB (BYTE 31
+0) value)."
+  (wasm-signed (i31-bits i31) 31))
+
+(defgeneric gc-struct-type (struct)
+  (:documentation "The type-def of STRUCT, a gc-struct (its defining module's)."))
+
+(defgeneric gc-struct-field (struct index)
+  (:documentation "The wasm value of field INDEX of STRUCT (a packed field unsigned)."))
+
+(defgeneric (setf gc-struct-field) (value struct index)
+  (:documentation "Set field INDEX of STRUCT to the wasm value VALUE."))
+
+(defgeneric gc-array-type (array)
+  (:documentation "The type-def of ARRAY, a gc-array."))
+
+(defgeneric gc-array-length (array)
+  (:documentation "The number of elements of ARRAY."))
+
+(defgeneric gc-array-element (array index)
+  (:documentation "The wasm value of element INDEX of ARRAY (packed: unsigned)."))
+
+(defgeneric (setf gc-array-element) (value array index)
+  (:documentation "Set element INDEX of ARRAY to the wasm value VALUE."))
+
 (defmethod print-object ((object tag-extern) stream)
   (print-unreadable-object (object stream :type t :identity (null (tag-extern-name object)))
     (format stream "~@[$~A~]" (tag-extern-name object))))
@@ -142,6 +187,22 @@ or :nan. No NaN ever passes through a host float."
 
 ;;; Conversion
 
+(defun ref-value-fits-p (value heap)
+  "Non-null VALUE is a reference of heap type HEAP. An externref is any object; an
+anyref any object but a function or an exception; a type index a function, struct
+or array (its exact type is the engine's to check)."
+  (case heap
+    (:extern t)
+    (:exn (typep value 'exception-object))
+    (:func (typep value 'function-extern))
+    (:any (not (typep value '(or function-extern exception-object))))
+    (:eq (typep value '(or i31 gc-struct gc-array)))
+    (:i31 (typep value 'i31))
+    (:struct (typep value 'gc-struct))
+    (:array (typep value 'gc-array))
+    ((:none :nofunc :noextern :noexn :bot) nil)
+    (t (typep value '(or function-extern gc-struct gc-array)))))
+
 (defun to-wasm-value (value type)
   "VALUE as a wasm value of TYPE (a val-type or :i32 :i64 :f32 :f64 :v128
 :funcref :externref :exnref). A v128 is one unsigned integer below 2^128, lane 0
@@ -172,19 +233,16 @@ an unknown designator is an error."
                   (ldb (byte 128 0) value)
                   (type-mismatch))))))
         (ref-type
-         (cond ((eq value :null)
-                (if (ref-type-nullable vt) value (type-mismatch)))
-               ((eq (ref-type-heap-type vt) :exn)
-                (if (typep value 'exception-object) value (type-mismatch)))
-               ((eq (ref-type-heap-type vt) :extern) value)
-               ;; :func or a type index: a function.
-               ((typep value 'function-extern) value)
-               (t (type-mismatch))))))))
+         (if (eq value :null)
+             (if (ref-type-nullable vt) value (type-mismatch))
+             (if (ref-value-fits-p value (ref-type-heap-type vt)) value (type-mismatch))))))))
 
 (defun wasm-value-equal (a b)
-  "Integers by =, wasm-floats by kind and bits, everything else by EQL."
+  "Integers by =, wasm-floats by kind and bits, i31s by value, everything else
+by EQL."
   (cond ((and (integerp a) (integerp b)) (= a b))
         ((and (wasm-float-p a) (wasm-float-p b))
          (and (eq (wasm-float-kind a) (wasm-float-kind b))
               (= (wasm-float-bits a) (wasm-float-bits b))))
+        ((and (i31-p a) (i31-p b)) (= (i31-bits a) (i31-bits b)))
         (t (eql a b))))

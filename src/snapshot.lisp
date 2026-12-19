@@ -87,7 +87,8 @@ changed."
 (defstruct (func-space (:constructor make-func-space (instance)))
   instance
   (map nil)
-  (names nil))
+  (names nil)
+  (seen (make-hash-table :test 'eq)))
 
 (defun func-space-ensure (space)
   "Fill SPACE: extern -> first index in the instance's function space, and names."
@@ -110,30 +111,71 @@ changed."
   space)
 
 (defun value-constant (value val-type space)
-  "One constant instruction for VALUE of VAL-TYPE, or NIL when it has none."
+  "The constant instructions (a list) for VALUE of VAL-TYPE, or NIL when it has
+none. A GC struct or array becomes struct.new / array.new_fixed over its fields;
+one reached twice (shared, or a cycle) has no constant form."
   (etypecase val-type
     (num-type
      (let* ((kind (num-type-kind val-type))
             (v (to-wasm-value value val-type)))
-       (ecase kind
-         (:i32 (const-insn :i32.const (wasm-signed v 32)))
-         (:i64 (const-insn :i64.const (wasm-signed v 64)))
-         (:f32 (const-insn :f32.const (wasm-float-bits v)))
-         (:f64 (const-insn :f64.const (wasm-float-bits v)))
-         (:v128 (const-insn :v128.const v)))))
+       (list (ecase kind
+               (:i32 (const-insn :i32.const (wasm-signed v 32)))
+               (:i64 (const-insn :i64.const (wasm-signed v 64)))
+               (:f32 (const-insn :f32.const (wasm-float-bits v)))
+               (:f64 (const-insn :f64.const (wasm-float-bits v)))
+               (:v128 (const-insn :v128.const v))))))
     (ref-type
      (let ((heap (ref-type-heap-type val-type)))
-       (cond ((eq value :null) (const-insn :ref.null heap))
+       (cond ((eq value :null) (list (const-insn :ref.null heap)))
              ((and (not (eq heap :extern)) (typep value 'function-extern))
               (func-space-ensure space)
               (let ((k (gethash value (func-space-map space))))
-                (and k (const-insn :ref.func
-                                   (make-idx k :name (svref (func-space-names space) k))))))
+                (and k (list (const-insn :ref.func
+                                         (make-idx k :name (svref (func-space-names space) k)))))))
+             ((typep value '(or i31 gc-struct gc-array))
+              (let ((insns (gc-value-constant value space)))
+                (and insns
+                     (if (eq heap :extern)
+                         (append insns (list (make-instance 'instruction :op :extern.convert_any)))
+                         insns))))
              (t nil))))))
 
+(defun gc-value-constant (value space)
+  "The constant instructions building the i31, struct or array VALUE, or NIL."
+  (flet ((op (op &rest args) (make-instance 'instruction :op op :args args))
+         (field-insns (field element)
+           (let ((storage (field-type-storage field)))
+             (if (keywordp storage)
+                 (list (const-insn :i32.const (wasm-signed element 32)))
+                 (value-constant element storage space))))
+         (type-index (def)
+           (position def (module-types (instance-module (func-space-instance space))))))
+    (cond ((typep value 'i31)
+           (list (const-insn :i32.const (i31-value value)) (op :ref.i31)))
+          ((gethash value (func-space-seen space)) nil)
+          (t
+           (setf (gethash value (func-space-seen space)) t)
+           (if (typep value 'gc-struct)
+               (let* ((def (gc-struct-type value))
+                      (k (type-index def))
+                      (parts (and k (loop for field in (struct-type-fields (type-def-type def))
+                                          for i from 0
+                                          collect (or (field-insns field (gc-struct-field value i))
+                                                      (return-from gc-value-constant nil))))))
+                 (and k (append (apply #'append parts) (list (op :struct.new (make-idx k))))))
+               (let* ((def (gc-array-type value))
+                      (k (type-index def))
+                      (field (array-type-field (type-def-type def)))
+                      (n (gc-array-length value))
+                      (parts (and k (loop for i below n
+                                          collect (or (field-insns field (gc-array-element value i))
+                                                      (return-from gc-value-constant nil))))))
+                 (and k (append (apply #'append parts)
+                                (list (op :array.new_fixed (make-idx k) n))))))))))
+
 (defun resolve-value (instance extern index value val-type space where)
-  "VALUE's constant instruction; else signal wasm-snapshot-value-error. NIL when
-USE-NULL was taken."
+  "VALUE's constant instructions (a list); else signal wasm-snapshot-value-error.
+NIL when USE-NULL was taken."
   (or (value-constant value val-type space)
       (restart-case
           (error 'wasm-snapshot-value-error
@@ -206,7 +248,7 @@ Reads in bounded chunks."
                                          (format nil "table ~D element ~D" index e)))))
           (cond (insn
                  (unless run-start (setf run-start e))
-                 (push (list insn) items))
+                 (push insn items))
                 (t (close-run)))))
       (close-run))
     (nreverse segments)))
@@ -230,10 +272,10 @@ Reads in bounded chunks."
          (push (if (global-mutable field)
                    (let* ((extern (instance-extern instance :global global-k))
                           (type (global-val-type field))
-                          (insn (or (resolve-value instance extern nil (global-value extern) type space
-                                                   (format nil "global ~D" global-k))
-                                    (const-insn :ref.null (ref-type-heap-type type)))))
-                     (copy-node field :init (list insn)))
+                          (insns (or (resolve-value instance extern nil (global-value extern) type space
+                                                    (format nil "global ~D" global-k))
+                                     (list (const-insn :ref.null (ref-type-heap-type type))))))
+                     (copy-node field :init insns))
                    field)
                fields)
          (incf global-k))

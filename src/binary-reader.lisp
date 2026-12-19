@@ -55,38 +55,36 @@
 ;;; Types and plain values
 
 (defun in-val-type (cur)
-  "A value type: a number type byte, the short funcref / externref, or 0x63 /
-0x64 and a heap type."
+  "A value type: a number type byte, an abstract heap type byte (the nullable
+reference), or 0x63 / 0x64 and a heap type."
   (let* ((start (bin-cur-pos cur))
          (byte (peek-u8 cur)))
-    (if (member byte '(#x63 #x64))
-        (in-ref-type cur)
-        (let ((designator (cdr (assoc (in-u8 cur) *val-type-bytes*))))
-          (unless designator (binary-error cur start "malformed value type"))
-          (make-val-type designator)))))
+    (cond ((member byte '(#x63 #x64)) (in-ref-type cur))
+          ((assoc byte *heap-type-bytes*) (in-ref-type cur))
+          (t (let ((designator (cdr (assoc (in-u8 cur) *val-type-bytes*))))
+               (unless designator (binary-error cur start "malformed value type"))
+               (make-val-type designator))))))
 
 (defun in-heap-type (cur)
-  "A heap type, an s33: 0x70 func, 0x6F extern, or a type index."
+  "A heap type, an s33: an abstract heap type (its byte as a negative number), or
+a type index."
   (let* ((start (bin-cur-pos cur))
-         (n (in-leb cur 33 t)))
-    (cond ((= n -16) :func)
-          ((= n -17) :extern)
-          ((= n -23) :exn)
+         (n (in-leb cur 33 t))
+         (entry (and (minusp n) (find n *heap-type-bytes* :key (lambda (e) (- (car e) 128))))))
+    (cond (entry (cdr entry))
           ((and (>= n 0) (<= n #xFFFFFFFF)) (new-idx n :type))
           (t (binary-error cur start "malformed heap type")))))
 
 (defun in-ref-type (cur)
-  "A reference type: 0x70 funcref, 0x6F externref, 0x63 (nullable) or 0x64
-(non-null) and a heap type. 0x63 0x70 reads as funcref."
+  "A reference type: an abstract heap type byte (nullable), or 0x63 (nullable) /
+0x64 (non-null) and a heap type. 0x63 0x70 reads as funcref."
   (let* ((start (bin-cur-pos cur))
-         (byte (in-u8 cur)))
-    (case byte
-      (#x70 (make-val-type :funcref))
-      (#x6F (make-val-type :externref))
-      (#x69 (make-val-type :exnref))
-      ((#x63 #x64) (make-instance 'ref-type :nullable (= byte #x63)
-                                            :heap-type (in-heap-type cur)))
-      (t (binary-error cur start "malformed reference type")))))
+         (byte (in-u8 cur))
+         (short (cdr (assoc byte *heap-type-bytes*))))
+    (cond (short (make-instance 'ref-type :nullable t :heap-type short))
+          ((member byte '(#x63 #x64))
+           (make-instance 'ref-type :nullable (= byte #x63) :heap-type (in-heap-type cur)))
+          (t (binary-error cur start "malformed reference type")))))
 
 (defun in-limits (cur &key (i32-range-check t))
   "Limits: a flag of *LIMITS-FLAGS*, then u64 bounds. With I32-RANGE-CHECK,
@@ -119,10 +117,11 @@ to the validator."
   (loop repeat (in-u32 cur) collect (funcall function)))
 
 (defun type-use-for (index)
-  "A type use of type INDEX with the params and results of that type."
+  "A type use of type INDEX with the params and results of that type (none when
+it is not a function type)."
   (let* ((types (rs-types *rs*))
          (def (and (< index (length types)) (aref types index)))
-         (sig (and def (type-def-type def))))
+         (sig (and def (typep (type-def-type def) 'func-type) (type-def-type def))))
     (make-instance 'type-use
                    :index (new-idx index :type)
                    :params (and sig (mapcar (lambda (p) (cons nil (cdr p)))
@@ -137,7 +136,8 @@ to the validator."
     (cond ((eql byte #x40)
            (in-u8 cur)
            (make-instance 'type-use))
-          ((and byte (or (assoc byte *val-type-bytes*) (member byte '(#x63 #x64))))
+          ((and byte (or (assoc byte *val-type-bytes*) (assoc byte *heap-type-bytes*)
+                         (member byte '(#x63 #x64))))
            (make-instance 'type-use :results (list (in-val-type cur))))
           (t
            (let ((index (in-leb cur 33 t)))
@@ -169,7 +169,7 @@ index, then a u64 offset."
   (unless (rs-data-count-use *rs*)
     (setf (rs-data-count-use *rs*) start)))
 
-(defun in-immediates (cur info stack func start)
+(defun in-immediates (cur info stack func start &optional sub)
   (ecase (op-info-imm info)
     (:none '())
     (:label (list (label-idx cur stack)))
@@ -183,7 +183,7 @@ index, then a u64 offset."
     (:table (list (new-idx (in-u32 cur) :table)))
     (:elem (list (new-idx (in-u32 cur) :elem)))
     (:data (note-data-count-use start)
-     (list (new-idx (in-u32 cur) :data)))
+           (list (new-idx (in-u32 cur) :data)))
     (:call-indirect (let* ((use (type-use-for (in-u32 cur)))
                            (table (new-idx (in-u32 cur) :table)))
                       (list table use)))
@@ -203,6 +203,27 @@ index, then a u64 offset."
     (:memory-init (note-data-count-use start)
                   (let ((data (new-idx (in-u32 cur) :data)))
                     (list (new-idx (in-u32 cur) :memory) data)))
+    (:type-field (let ((type (new-idx (in-u32 cur) :type)))
+                   (list type (new-idx (in-u32 cur) :field type))))
+    (:type-n (let ((type (new-idx (in-u32 cur) :type)))
+               (list type (in-u32 cur))))
+    (:type-data (when func (note-data-count-use start)) ; a constant expression: no data count needed
+                (let ((type (new-idx (in-u32 cur) :type)))
+                  (list type (new-idx (in-u32 cur) :data))))
+    (:type-elem (let ((type (new-idx (in-u32 cur) :type)))
+                  (list type (new-idx (in-u32 cur) :elem))))
+    (:type-type (let ((dst (new-idx (in-u32 cur) :type)))
+                  (list dst (new-idx (in-u32 cur) :type))))
+    (:ref-type (list (make-instance 'ref-type :nullable (oddp sub) :heap-type (in-heap-type cur))))
+    (:br-cast (let* ((at (bin-cur-pos cur))
+                     (flags (in-u8 cur)))
+                (when (> flags 3) (binary-error cur at "malformed cast flags"))
+                (let* ((label (label-idx cur stack))
+                       (h1 (in-heap-type cur))
+                       (h2 (in-heap-type cur)))
+                  (list label
+                        (make-instance 'ref-type :nullable (logbitp 0 flags) :heap-type h1)
+                        (make-instance 'ref-type :nullable (logbitp 1 flags) :heap-type h2)))))
     (:i32 (list (in-leb cur 32 t)))
     (:i64 (list (in-leb cur 64 t)))
     (:f32 (list (in-fixed cur 4)))
@@ -232,10 +253,12 @@ outside the try_table."
       (t (binary-error cur at "malformed catch clause")))))
 
 (defun in-instr (cur byte start stack func)
-  (let ((info (cond ((= byte #xFC) (gethash (in-u32 cur) *op-by-fc*))
-                    ((= byte #xFD) (gethash (in-u32 cur) *op-by-fd*))
-                    ((= byte #x1C) (find-op "select"))
-                    (t (aref *op-by-byte* byte)))))
+  (let* ((sub nil)
+         (info (cond ((= byte #xFC) (gethash (in-u32 cur) *op-by-fc*))
+                     ((= byte #xFD) (gethash (in-u32 cur) *op-by-fd*))
+                     ((= byte #xFB) (gethash (setf sub (in-u32 cur)) *op-by-fb*))
+                     ((= byte #x1C) (find-op "select"))
+                     (t (aref *op-by-byte* byte)))))
     (unless info (binary-error cur start "illegal opcode ~2,'0X" byte))
     (case (op-info-imm info)
       ((:block :loop :if)
@@ -269,7 +292,7 @@ outside the try_table."
                                              (list (in-vec cur (lambda () (in-val-type cur))))
                                              '())))
       (t (make-instance 'instruction :op (op-info-keyword info)
-                                     :args (in-immediates cur info stack func start))))))
+                                     :args (in-immediates cur info stack func start sub))))))
 
 (defun in-expr (cur &optional func)
   "An expression ending in END at its top level."
@@ -290,18 +313,50 @@ outside the try_table."
            (binary-error ,cur (bin-cur-pos ,cur) "section size mismatch"))
          (setf (bin-cur-end ,cur) ,old)))))
 
+(defun read-field-type (cur)
+  "A field type: storage (0x78 i8, 0x77 i16 or a value type), then mutability."
+  (let ((storage (case (peek-u8 cur)
+                   (#x78 (in-u8 cur) :i8)
+                   (#x77 (in-u8 cur) :i16)
+                   (t (in-val-type cur)))))
+    (make-instance 'field-type :storage storage :mutable (in-mutability cur))))
+
+(defun read-comp-type (cur)
+  "A composite type: 0x60 func, 0x5F struct, 0x5E array."
+  (let* ((start (bin-cur-pos cur))
+         (byte (in-u8 cur)))
+    (case byte
+      (#x60 (let* ((params (in-vec cur (lambda () (cons nil (in-val-type cur)))))
+                   (results (in-vec cur (lambda () (in-val-type cur)))))
+              (make-instance 'func-type :params params :results results)))
+      (#x5F (make-instance 'struct-type :fields (in-vec cur (lambda () (read-field-type cur)))))
+      (#x5E (make-instance 'array-type :field (read-field-type cur)))
+      (t (binary-error cur start "malformed function type")))))
+
+(defun read-sub-type (cur)
+  "A subtype: 0x50 (open) or 0x4F (final) and supertype indices, then a
+composite type; a bare composite type is final with no supertypes."
+  (let ((byte (peek-u8 cur))
+        (final t)
+        (supertypes '()))
+    (when (member byte '(#x50 #x4F))
+      (in-u8 cur)
+      (setf final (= byte #x4F)
+            supertypes (in-vec cur (lambda () (new-idx (in-u32 cur) :type)))))
+    (let ((def (make-instance 'type-def :sig (read-comp-type cur)
+                                        :final final :supertypes supertypes)))
+      (vector-push-extend def (rs-types *rs*))
+      def)))
+
 (defun read-type-section (cur)
+  "The type section's entries: a rec-group for each 0x4E group, else a type-def.
+Every type-def is added to the flat type space."
   (in-vec cur (lambda ()
-                (let ((start (bin-cur-pos cur)))
-                  (unless (= (in-u8 cur) #x60)
-                    (binary-error cur start "malformed function type"))
-                  (let* ((params (in-vec cur (lambda () (cons nil (in-val-type cur)))))
-                         (results (in-vec cur (lambda () (in-val-type cur))))
-                         (def (make-instance 'type-def
-                                             :sig (make-instance 'func-type :params params
-                                                                            :results results))))
-                    (vector-push-extend def (rs-types *rs*))
-                    def)))))
+                (if (eql (peek-u8 cur) #x4E)
+                    (progn (in-u8 cur)
+                      (make-instance 'rec-group
+                                     :types (in-vec cur (lambda () (read-sub-type cur)))))
+                    (read-sub-type cur)))))
 
 (defun read-tag-type (cur)
   "A tag type: attribute 0x00, then a type index."
@@ -550,7 +605,7 @@ expr (a table with an init expression)."
                       (sub-end (+ (bin-cur-pos cur) size)))
                  (when (> sub-end end)
                    (binary-error cur at "name subsection runs past the section"))
-                 (cond ((member id '(0 1 2 3 4 5 6 7 8 9 11 12))
+                 (cond ((member id '(0 1 2 3 4 5 6 7 8 9 10 11 12))
                         (unless (> id last)
                           (binary-error cur at "name subsection ~D out of order or repeated" id))
                         (setf last id)
@@ -558,7 +613,7 @@ expr (a table with an init expression)."
                           (setf (gethash id table)
                                 (case id
                                   (0 (in-name cur))
-                                  ((2 3 12) (in-indirect-map cur))
+                                  ((2 3 10 12) (in-indirect-map cur))
                                   (t (in-name-map cur))))))
                        (t (setf (bin-cur-pos cur) sub-end))))))
     table))
@@ -600,8 +655,15 @@ expr (a table with an init expression)."
                        when insn do (setf (slot-value insn 'label) name)))
       (loop for (ti . map) in (gethash 12 table)
             for def = (nth-or-nil ti types)
-            when def
-              do (set-cell-names (func-type-params (type-def-type def)) map)))))
+            when (and def (typep (type-def-type def) 'func-type))
+              do (set-cell-names (func-type-params (type-def-type def)) map))
+      (loop for (ti . map) in (gethash 10 table)
+            for def = (nth-or-nil ti types)
+            when (and def (typep (type-def-type def) 'struct-type))
+              do (loop with fields = (struct-type-fields (type-def-type def))
+                       for (fi . name) in map
+                       for field = (nth fi fields)
+                       when field do (setf (slot-value field 'name) name))))))
 
 (defun fill-idx-names ()
   (let ((funcs (space-vector :func (rs-funcs *rs*)))
@@ -618,6 +680,12 @@ expr (a table with an init expression)."
                    (case space
                      (:func (let ((f (nth-or-nil value funcs))) (and f (func-name f))))
                      (:label (and (typep aux 'instruction) (instruction-label aux)))
+                     (:field (let* ((types (rs-types *rs*))
+                                    (n (idx-value aux))
+                                    (def (and (integerp n) (nth-or-nil n types)))
+                                    (comp (and def (type-def-type def)))
+                                    (field (and (typep comp 'struct-type) (nth value (struct-type-fields comp)))))
+                               (and field (field-type-name field))))
                      (:local (let ((cell (and aux (nth value (append (type-use-params (func-type-use aux))
                                                                      (func-locals aux))))))
                                (and cell (car cell))))

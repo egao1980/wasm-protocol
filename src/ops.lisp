@@ -238,6 +238,40 @@ signature, see ADD-SIMD-OP) and, for memory instructions, the natural alignment
   (add-op "ref.func" :func 0 1)
   (add-op "ref.as_non_null" :none 1 1)
   (add-op "ref.extern" :ref-extern 0 1)
+  (add-op "ref.host" :ref-extern 0 1)
+  (progn
+    ;; .wast result patterns: no encoding, read only in results
+    (dolist (name '("ref.struct" "ref.array" "ref.any"))
+      (add-op name :wast-pattern 0 1))
+    ;; garbage collection (3.0 slice 6); typed in code
+    (add-op "ref.eq" :none 2 1)
+    (add-op "ref.i31" :none 1 1)
+    (add-op "i31.get_s" :none 1 1)
+    (add-op "i31.get_u" :none 1 1)
+    (add-op "ref.test" :ref-type 1 1)
+    (add-op "ref.cast" :ref-type 1 1)
+    (add-op "br_on_cast" :br-cast 1 nil)
+    (add-op "br_on_cast_fail" :br-cast 1 nil)
+    (add-op "any.convert_extern" :none 1 1)
+    (add-op "extern.convert_any" :none 1 1)
+    (add-op "struct.new" :type nil 1)
+    (add-op "struct.new_default" :type 0 1)
+    (dolist (name '("struct.get" "struct.get_s" "struct.get_u"))
+      (add-op name :type-field 1 1))
+    (add-op "struct.set" :type-field 2 0)
+    (add-op "array.new" :type 2 1)
+    (add-op "array.new_default" :type 1 1)
+    (add-op "array.new_fixed" :type-n nil 1)
+    (add-op "array.new_data" :type-data 2 1)
+    (add-op "array.new_elem" :type-elem 2 1)
+    (dolist (name '("array.get" "array.get_s" "array.get_u"))
+      (add-op name :type 2 1))
+    (add-op "array.set" :type 3 0)
+    (add-op "array.len" :none 1 1)
+    (add-op "array.fill" :type 4 0)
+    (add-op "array.copy" :type-type 5 0)
+    (add-op "array.init_data" :type-data 4 0)
+    (add-op "array.init_elem" :type-elem 4 0))
   ;; parametric
   (add-op "drop" :none 1 0)
   (add-op "select" :select 3 1)
@@ -337,10 +371,22 @@ signature, see ADD-SIMD-OP) and, for memory instructions, the natural alignment
   '(("i32" . :i32) ("i64" . :i64) ("f32" . :f32) ("f64" . :f64) ("v128" . :v128)
     ("funcref" . :funcref) ("externref" . :externref) ("exnref" . :exnref)))
 
-(defparameter *heap-types* '(("func" . :func) ("extern" . :extern) ("exn" . :exn)))
+(defparameter *heap-types*
+  '(("func" . :func) ("extern" . :extern) ("exn" . :exn) ("any" . :any) ("eq" . :eq)
+    ("i31" . :i31) ("struct" . :struct) ("array" . :array) ("none" . :none)
+    ("nofunc" . :nofunc) ("noextern" . :noextern) ("noexn" . :noexn))
+  "The abstract heap types by text.")
+
+(defparameter *ref-shorthands*
+  '(("funcref" . :func) ("externref" . :extern) ("exnref" . :exn) ("anyref" . :any)
+    ("eqref" . :eq) ("i31ref" . :i31) ("structref" . :struct) ("arrayref" . :array)
+    ("nullref" . :none) ("nullfuncref" . :nofunc) ("nullexternref" . :noextern)
+    ("nullexnref" . :noexn))
+  "Shorthand reference types: text -> heap type of the nullable reference.")
 
 (defparameter *field-keywords*
-  '("type" "import" "func" "table" "memory" "global" "tag" "export" "start" "elem" "data"))
+  '("type" "rec" "import" "func" "table" "memory" "global" "tag" "export" "start" "elem"
+    "data"))
 
 (defparameter *section-names*
   '(("type" . :type) ("import" . :import) ("func" . :func) ("table" . :table)

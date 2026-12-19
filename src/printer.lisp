@@ -8,6 +8,8 @@
 (defvar *style* :folded)
 (defvar *funcs* nil "Function index space of the module being printed, or NIL.")
 
+(defvar *types* nil "Type definitions of the module being printed (index order), or NIL.")
+
 (defun emit-line (control &rest args)
   (loop repeat *indent* do (write-string "  " *out*))
   (apply #'format *out* control args)
@@ -63,12 +65,20 @@ validator's bottom."
 (defun vt-text (type)
   (etypecase type
     (num-type (string-downcase (symbol-name (num-type-kind type))))
-    (ref-type (let ((heap (ref-type-heap-type type)))
-                (cond ((and (ref-type-nullable type) (eq heap :func)) "funcref")
-                      ((and (ref-type-nullable type) (eq heap :extern)) "externref")
-                      ((and (ref-type-nullable type) (eq heap :exn)) "exnref")
-                      (t (format nil "(ref~:[~; null~] ~A)" (ref-type-nullable type)
-                                 (heap-type-text heap))))))))
+    (ref-type (let* ((heap (ref-type-heap-type type))
+                     (short (and (ref-type-nullable type) (keywordp heap)
+                                 (car (rassoc heap *ref-shorthands*)))))
+                (or short
+                    (format nil "(ref~:[~; null~] ~A)" (ref-type-nullable type)
+                            (heap-type-text heap)))))))
+
+(defun storage-text (storage)
+  (if (keywordp storage) (string-downcase (symbol-name storage)) (vt-text storage)))
+
+(defun field-type-text (field)
+  (if (field-type-mutable field)
+      (format nil "(mut ~A)" (storage-text (field-type-storage field)))
+      (storage-text (field-type-storage field))))
 
 (defun params-text (params)
   (format nil "~{~A~}"
@@ -141,7 +151,11 @@ first; a .wast result with NaN-pattern lanes in its own shape."
     (with-output-to-string (s)
       (write-string (op-name op) s)
       (case (and info (op-info-imm info))
-        ((:i32 :i64 :ref-extern) (format s " ~D" (first args)))
+        ((:i32 :i64 :ref-extern) (when args (format s " ~D" (first args))))
+        (:type-n (format s " ~A ~D" (idx-text (first args)) (second args)))
+        (:ref-type (format s " ~A" (vt-text (first args))))
+        (:br-cast (format s " ~A ~A ~A" (idx-text (first args)) (vt-text (second args))
+                          (vt-text (third args))))
         (:f32 (format s " ~A" (float-arg-text (first args) 32)))
         (:f64 (format s " ~A" (float-arg-text (first args) 64)))
         (:memarg (write-string (memarg-text (first args) info) s))
@@ -218,6 +232,14 @@ first; a .wast result with NaN-pattern lanes in its own shape."
       ((:call_indirect :return_call_indirect)
        (multiple-value-bind (params results) (type-use-shape (second (instruction-args insn)))
          (values (1+ params) results)))
+      (:struct.new
+       (let* ((index (idx-value (first (instruction-args insn))))
+              (def (and *types* (integerp index) (< -1 index (length *types*))
+                        (aref *types* index))))
+         (if (and def (typep (type-def-type def) 'struct-type))
+             (values (length (struct-type-fields (type-def-type def))) 1)
+             (values nil nil))))
+      (:array.new_fixed (values (second (instruction-args insn)) 1))
       (t (if info
              (values (op-info-pops info) (op-info-pushes info))
              (values nil nil))))))
@@ -294,11 +316,38 @@ operands, so unfolding the trees gives INSTRS back in order."
     (tag (format nil "(tag~A~A)" (name-part (tag-name desc))
                  (type-use-text (tag-type-use desc))))))
 
+(defun comp-type-text (comp)
+  "Text of composite type COMP: (func ...), (struct (field ...)*) or (array ft)."
+  (etypecase comp
+    (func-type (format nil "(func~A~A)" (params-text (func-type-params comp))
+                       (results-text (func-type-results comp))))
+    (struct-type (format nil "(struct~{ ~A~})"
+                         (mapcar (lambda (f)
+                                   (format nil "(field~@[ $~A~] ~A)" (field-type-name f)
+                                           (field-type-text f)))
+                                 (struct-type-fields comp))))
+    (array-type (format nil "(array ~A)" (field-type-text (array-type-field comp))))))
+
+(defun type-def-text (node)
+  "type $name and its definition: the composite type alone when final with no
+supertypes, else (sub final? idx* comptype)."
+  (let ((comp (comp-type-text (type-def-type node)))
+        (supers (type-def-supertypes node)))
+    (format nil "type~A ~A" (name-part (type-def-name node))
+            (if (and (type-def-final node) (null supers))
+                comp
+                (format nil "(sub~:[~; final~]~{ ~A~} ~A)" (type-def-final node)
+                        (mapcar #'idx-text supers) comp)))))
+
 (defmethod print-field ((node type-def))
-  (let ((sig (type-def-type node)))
-    (emit-node node (format nil "type~A (func~A~A)" (name-part (type-def-name node))
-                            (params-text (func-type-params sig))
-                            (results-text (func-type-results sig))))))
+  (emit-node node (type-def-text node)))
+
+(defmethod print-field ((node rec-group))
+  (let ((types (rec-group-types node)))
+    (if (or (node-trailing-comments node)
+            (some (lambda (td) (or (node-comments td) (node-trailing-comments td))) types))
+        (emit-node node "rec" (lambda () (mapc #'print-field types)))
+        (emit-node node (format nil "rec~{ (~A)~}" (mapcar #'type-def-text types))))))
 
 (defmethod print-field ((node func))
   (emit-node node
@@ -394,7 +443,8 @@ operands, so unfolding the trees gives INSTRS back in order."
           'simple-vector))
 
 (defun print-module (module)
-  (let ((*funcs* (func-space module)))
+  (let ((*funcs* (func-space module))
+        (*types* (coerce (module-types module) 'simple-vector)))
     (emit-node module (format nil "module~A" (name-part (module-name module)))
                (when (module-fields module)
                  (lambda () (mapc #'print-field (module-fields module)))))))
