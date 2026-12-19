@@ -11,11 +11,11 @@
   (ok (= 90 (length (spec-fixture-files :suite :wg-2.0))))
   (let ((files (spec-fixture-files :suite :wg-3.0))
         (directory (spec-fixture-directory :suite :wg-3.0)))
-    (ok (= 66 (length files)))
+    (ok (= 68 (length files)))
     (ok (every (lambda (f) (equal "wast" (pathname-type f))) files))
     (ok (equal "memory64/address64.wast" (enough-namestring (first files) directory))
         "sorted by path relative to the suite directory")
-    (ok (equal "multi-memory/traps0.wast" (enough-namestring (car (last files)) directory)))
+    (ok (equal "return_call_indirect.wast" (enough-namestring (car (last files)) directory)))
     (ok (probe-file (merge-pathnames "SOURCE" directory)))))
 
 (deftest superseded-commands
