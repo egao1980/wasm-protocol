@@ -66,6 +66,7 @@
                (:file "typed-refs")
                (:file "exceptions")
                (:file "simd")
+               (:file "gc")
                (:file "spec-3")
                (:file "redefine")
                (:file "engine-package")

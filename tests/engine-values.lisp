@@ -207,3 +207,50 @@
       (ok (equal '(42) (wasm-exception-values c)))
       (ok (typep (wasm-exception-object c) 'exception-object)))
     (ok (typep (caught (throw-exception tag)) 'wasm-value-error) "values checked against the params")))
+
+;;; WebAssembly 3.0 slice 6 (wasm-protocol#35): GC references. Struct and array
+;;; objects are made only by an engine: their behaviour is the backend's contract
+;;; (wasm-backend-lisp#12); here the protocol's names, i31 objects and conversion.
+
+(defun gc-ref-type (heap-type &optional (nullable t))
+  (make-instance 'ref-type :nullable nullable :heap-type heap-type))
+
+(deftest gc-object-protocol
+  (dolist (class '(gc-struct gc-array i31))
+    (ok (find-class class nil) (format nil "class ~(~A~)" class)))
+  (dolist (name '(make-i31 i31-value gc-struct-type gc-struct-field gc-array-type
+                  gc-array-length gc-array-element))
+    (ok (fboundp name) (format nil "~(~A~)" name)))
+  (ok (fboundp '(setf gc-struct-field)) "(setf gc-struct-field)")
+  (ok (fboundp '(setf gc-array-element)) "(setf gc-array-element)"))
+
+(deftest i31-objects
+  (let ((i (make-i31 5)))
+    (ok (typep i 'i31))
+    (ok (eql 5 (i31-value i)))
+    (ok (wasm-value-equal i i)))
+  (ok (eql -1 (i31-value (make-i31 -1))) "the signed 31-bit value")
+  (ok (eql (1- (expt 2 30)) (i31-value (make-i31 (1- (expt 2 30))))))
+  (ok (eql (- (expt 2 30)) (i31-value (make-i31 (- (expt 2 30)))))))
+
+(deftest gc-values-convert
+  (let ((i (make-i31 7))
+        (object (list 1 2)))
+    (dolist (heap '(:any :eq :i31))
+      (ok (eq i (to-wasm-value i (gc-ref-type heap))) (format nil "an i31 is a (ref null ~(~A~))" heap))
+      (ok (eq :null (to-wasm-value :null (gc-ref-type heap)))))
+    (ok (eq i (to-wasm-value i (gc-ref-type :i31 nil))) "(ref i31)")
+    (ok (typep (caught (to-wasm-value :null (gc-ref-type :i31 nil))) 'wasm-value-error) "non-null")
+    (ok (eq object (to-wasm-value object (gc-ref-type :any))) "a host object is an anyref, kept EQ")
+    (ok (eql 3 (to-wasm-value 3 (gc-ref-type :any))) "any host object")
+    (ok (typep (caught (to-wasm-value object (gc-ref-type :eq))) 'wasm-value-error) "a host object is not an eqref")
+    (ok (typep (caught (to-wasm-value object (gc-ref-type :i31))) 'wasm-value-error))
+    (ok (typep (caught (to-wasm-value 5 (gc-ref-type :i31))) 'wasm-value-error) "an integer is not an i31")
+    (ok (typep (caught (to-wasm-value i (gc-ref-type :struct))) 'wasm-value-error) "an i31 is not a structref")
+    (ok (typep (caught (to-wasm-value i (gc-ref-type :array))) 'wasm-value-error) "nor an arrayref")
+    (dolist (heap '(:none :nofunc :noextern))
+      (ok (eq :null (to-wasm-value :null (gc-ref-type heap))) (format nil "(ref null ~(~A~)): only null" heap)))
+    (ok (typep (caught (to-wasm-value i (gc-ref-type :none))) 'wasm-value-error))
+    (ok (typep (caught (to-wasm-value object (gc-ref-type :noextern))) 'wasm-value-error))
+    (ok (eq i (to-wasm-value i :externref)) "extern.convert_any of an i31: the same object as an externref")
+    (ok (typep (caught (to-wasm-value i :funcref)) 'wasm-value-error))))
