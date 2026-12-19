@@ -53,12 +53,21 @@
 (defun name-text (string)
   (bytes-text (utf-8-octets string)))
 
+(defun heap-type-text (heap)
+  "Text of heap type HEAP: func, extern, a type index as written, bot for the
+validator's bottom."
+  (if (typep heap 'idx)
+      (idx-text heap)
+      (string-downcase (symbol-name heap))))
+
 (defun vt-text (type)
   (etypecase type
     (num-type (string-downcase (symbol-name (num-type-kind type))))
-    (ref-type (ecase (ref-type-heap-type type)
-                (:func "funcref")
-                (:extern "externref")))))
+    (ref-type (let ((heap (ref-type-heap-type type)))
+                (cond ((and (ref-type-nullable type) (eq heap :func)) "funcref")
+                      ((and (ref-type-nullable type) (eq heap :extern)) "externref")
+                      (t (format nil "(ref~:[~; null~] ~A)" (ref-type-nullable type)
+                                 (heap-type-text heap))))))))
 
 (defun params-text (params)
   (format nil "~{~A~}"
@@ -123,7 +132,7 @@
         (:call-indirect (format s " ~A~A" (idx-text (first args)) (type-use-text (second args))))
         (:select (when args
                    (format s " (result~{ ~A~})" (mapcar #'vt-text (first args)))))
-        (:heap-type (format s " ~(~A~)" (first args)))
+        (:heap-type (when args (format s " ~A" (heap-type-text (first args)))))
         (:memory (format s "~@[ ~A~]" (memory-idx-text (first args))))
         (:memory-copy (when (or (memory-idx-text (first args)) (memory-idx-text (second args)))
                         (format s " ~A ~A" (idx-text (first args)) (idx-text (second args)))))
@@ -274,7 +283,9 @@ operands, so unfolding the trees gives INSTRS back in order."
 
 (defmethod print-field ((node table))
   (emit-node node (format nil "table~A ~A ~A" (name-part (table-name node))
-                          (limits-text (table-limits node)) (vt-text (table-ref-type node)))))
+                          (limits-text (table-limits node)) (vt-text (table-ref-type node)))
+             (when (table-init node)
+               (lambda () (print-instrs (table-init node))))))
 
 (defmethod print-field ((node memory))
   (emit-node node (format nil "memory~A ~A" (name-part (memory-name node))

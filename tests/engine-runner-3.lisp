@@ -11,11 +11,11 @@
   (ok (= 90 (length (spec-fixture-files :suite :wg-2.0))))
   (let ((files (spec-fixture-files :suite :wg-3.0))
         (directory (spec-fixture-directory :suite :wg-3.0)))
-    (ok (= 68 (length files)))
+    (ok (= 81 (length files)))
     (ok (every (lambda (f) (equal "wast" (pathname-type f))) files))
-    (ok (equal "memory64/address64.wast" (enough-namestring (first files) directory))
+    (ok (equal "br_on_non_null.wast" (enough-namestring (first files) directory))
         "sorted by path relative to the suite directory")
-    (ok (equal "return_call_indirect.wast" (enough-namestring (car (last files)) directory)))
+    (ok (equal "unreached-valid.wast" (enough-namestring (car (last files)) directory)))
     (ok (probe-file (merge-pathnames "SOURCE" directory)))))
 
 (deftest superseded-commands
@@ -26,9 +26,10 @@
   (ok (equal '(125 145 165 184 203 223 242 261 279 297)
              (mapcar #'car (spec-superseded-commands (fixture-2 "binary.wast")))))
   (ok (equal '(217 225) (mapcar #'car (spec-superseded-commands (fixture-2 "binary-leb128.wast")))))
+  (ok (equal '(27 31 35) (mapcar #'car (spec-superseded-commands (fixture-2 "table.wast")))))
   (ok (equal '(891 910 929 948 967) (mapcar #'car (spec-superseded-commands (fixture-2 "align.wast")))))
   (ok (null (spec-superseded-commands (fixture-2 "i32.wast"))))
-  (ok (= 22 (loop for f in (spec-fixture-files) sum (length (spec-superseded-commands f)))))
+  (ok (= 25 (loop for f in (spec-fixture-files) sum (length (spec-superseded-commands f)))))
   (ok (null (spec-superseded-commands (first (spec-fixture-files :suite :wg-3.0))))
       "3.0 files supersede nothing"))
 
@@ -42,7 +43,9 @@
   (ok (null (wast-report-skipped (run-wast "(module)" (engine)))) "script text skips nothing"))
 
 (deftest runner-names-3-files
-  (let ((file (first (spec-fixture-files :suite :wg-3.0))))
+  (let ((file (find "memory64/address64.wast" (spec-fixture-files :suite :wg-3.0)
+                    :key (lambda (f) (enough-namestring f (spec-fixture-directory :suite :wg-3.0)))
+                    :test #'equal)))
     (ok (equal "memory64/address64.wast" (wast-report-name (run-wast file (engine))))))
   (ok (equal "i32.wast" (wast-report-name (run-wast (fixture-2 "i32.wast") (engine))))))
 

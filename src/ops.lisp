@@ -56,10 +56,15 @@ address operand (the address type of the instruction's memory)."
   (add-op "call_indirect" :call-indirect nil nil)
   (add-op "return_call" :func nil nil)
   (add-op "return_call_indirect" :call-indirect nil nil)
+  (add-op "call_ref" :type nil nil)
+  (add-op "return_call_ref" :type nil nil)
+  (add-op "br_on_null" :label 1 nil)
+  (add-op "br_on_non_null" :label 1 nil)
   ;; references
   (add-op "ref.null" :heap-type 0 1)
   (add-op "ref.is_null" :none 1 1)
   (add-op "ref.func" :func 0 1)
+  (add-op "ref.as_non_null" :none 1 1)
   (add-op "ref.extern" :ref-extern 0 1)
   ;; parametric
   (add-op "drop" :none 1 0)

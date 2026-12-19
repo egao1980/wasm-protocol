@@ -219,18 +219,41 @@ malformed when their memory turns out to be an i32 memory.")
 
 ;;; Types
 
+(defun parse-heap-type (c)
+  "A heap type: func or extern (a keyword), or a type index (an idx resolved in
+the type space)."
+  (let ((item (cpeek c)))
+    (cond ((and (kw-p item) (lookup-keyword (tok-text item) *heap-types*))
+           (cnext c)
+           (lookup-keyword (tok-text item) *heap-types*))
+          ((idx-tok-p item) (parse-idx c :type))
+          (t (syntax-error-at (or item (cur-end c)) "unexpected token ~A: expected a heap type"
+                              (item-text item))))))
+
+(defun parse-ref-type-group (group)
+  "The ref type of the (ref null? heaptype) GROUP."
+  (let* ((gc (enter group))
+         (nullable (when (kw-p (cpeek gc) "null") (cnext gc) t))
+         (heap (parse-heap-type gc)))
+    (expect-end gc)
+    (make-instance 'ref-type :nullable nullable :heap-type heap)))
+
 (defun parse-val-type (c &optional (table *val-types*))
-  (let* ((item (cnext c))
-         (designator (and (kw-p item) (lookup-keyword (tok-text item) table))))
-    (unless designator
-      (syntax-error-at (or item (cur-end c)) "unexpected token ~A: expected a value type"
-                       (item-text item)))
-    (make-val-type designator)))
+  (let ((item (cnext c)))
+    (if (head-p item "ref")
+        (parse-ref-type-group item)
+        (let ((designator (and (kw-p item) (lookup-keyword (tok-text item) table))))
+          (unless designator
+            (syntax-error-at (or item (cur-end c)) "unexpected token ~A: expected a value type"
+                             (item-text item)))
+          (make-val-type designator)))))
 
 (defparameter *ref-types* '(("funcref" . :funcref) ("externref" . :externref)))
 
 (defun ref-type-kw-p (item)
-  (and (kw-p item) (lookup-keyword (tok-text item) *ref-types*) t))
+  "ITEM starts a reference type: funcref, externref or a (ref ...) group."
+  (or (and (kw-p item) (lookup-keyword (tok-text item) *ref-types*) t)
+      (head-p item "ref")))
 
 (defun parse-params-results (c names)
   (let ((params '()) (results '()))
@@ -283,9 +306,10 @@ malformed when their memory turns out to be an i32 memory.")
           ((kw-p item "i32") (cnext c) :i32)
           (t :i32))))
 
-(defun parse-limits (c &optional (address-type :i32))
-  "Limits with ADDRESS-TYPE: u32 bounds for :i32, u64 for :i64."
-  (flet ((bound () (if (eq address-type :i64) (parse-u64 c) (parse-u32 c))))
+(defun parse-limits (c &optional (address-type :i32) table)
+  "Limits with ADDRESS-TYPE: u32 bounds for an :i32 memory, u64 for :i64 and for
+any TABLE (3.0 reads a table size past 2^32-1; the validator refuses it)."
+  (flet ((bound () (if (or table (eq address-type :i64)) (parse-u64 c) (parse-u32 c))))
     (let* ((minimum (bound))
            (maximum (when (and (tok-p (cpeek c)) (eq (tok-kind (cpeek c)) :num))
                       (bound))))
@@ -547,7 +571,10 @@ Values: the instructions and the stop token (NIL when C ran out)."
     (:f64 (list (parse-float-arg c 64)))
     (:local (list (parse-idx c :local)))
     (:global (list (parse-idx c :global)))
-    (:func (list (parse-idx c :func)))
+    (:func (if (and *wast* (null (cpeek c)))
+               '()
+               (list (parse-idx c :func))))
+    (:type (list (parse-idx c :type)))
     (:elem (list (parse-idx c :elem)))
     (:data (list (parse-idx c :data)))
     (:label (list (parse-label c)))
@@ -568,11 +595,9 @@ Values: the instructions and the stop token (NIL when C ran out)."
                 (let ((gc (enter (cnext c))))
                   (loop while (cpeek gc) do (push (parse-val-type gc) types))))
        (if written (list (nreverse types)) '())))
-    (:heap-type (list (let ((item (cnext c)))
-                        (or (and (kw-p item) (lookup-keyword (tok-text item) *heap-types*))
-                            (syntax-error-at (or item (cur-end c))
-                                             "unexpected token ~A: expected a heap type"
-                                             (item-text item))))))
+    (:heap-type (if (and *wast* (null (cpeek c)))
+                    '()
+                    (list (parse-heap-type c))))
     (:table (list (or (opt-idx c :table) (make-idx 0))))
     (:table-copy
      (if (idx-tok-p (cpeek c))
@@ -696,7 +721,7 @@ Values: the instructions and the stop token (NIL when C ran out)."
          (address-type (opt-address-type c)))
     (cond
       (import
-       (let* ((limits (parse-limits c address-type))
+       (let* ((limits (parse-limits c address-type t))
               (desc (note-def (make-instance 'table :name name :limits limits
                                                     :ref-type (parse-val-type c *ref-types*))
                               id)))
@@ -722,14 +747,18 @@ Values: the instructions and the stop token (NIL when C ran out)."
                    (list (make-instance 'element-segment
                                         :mode :active :table (target-idx table name :table)
                                         :offset (zero-offset address-type)
-                                        :ref-type (make-val-type
-                                                   (if (eq (ref-type-heap-type ref-type) :func)
-                                                       :funcref :externref))
+                                        :ref-type (let ((heap (ref-type-heap-type ref-type)))
+                                                    (if (keywordp heap)
+                                                        (make-val-type
+                                                         (if (eq heap :func) :funcref :externref))
+                                                        ref-type))
                                         :items items))))))
       (t
-       (let* ((limits (parse-limits c address-type))
+       (let* ((limits (parse-limits c address-type t))
+              (ref-type (parse-val-type c *ref-types*))
+              (init (let ((*labels* '())) (parse-instrs c)))
               (table (note-def (make-instance 'table :name name :limits limits
-                                                     :ref-type (parse-val-type c *ref-types*))
+                                                     :ref-type ref-type :init init)
                                id)))
          (cons table (make-exports exports table name :table)))))))
 
@@ -805,7 +834,7 @@ Values: the instructions and the stop token (NIL when C ran out)."
            (desc (ecase kind
                    (:func (make-instance 'func :name (id-name id)
                                                :type-use (parse-type-use gc :names t)))
-                   (:table (let ((limits (parse-limits gc (opt-address-type gc))))
+                   (:table (let ((limits (parse-limits gc (opt-address-type gc) t)))
                              (make-instance 'table :name (id-name id) :limits limits
                                                    :ref-type (parse-val-type gc *ref-types*))))
                    (:memory (make-instance 'memory :name (id-name id)
@@ -862,7 +891,7 @@ Values: the instructions and the stop token (NIL when C ran out)."
              (setf table (parse-idx gc :table) explicit-table t)
              (expect-end gc))
            (setf mode :active offset (parse-offset c)))
-          ((and (grp-p item) (not (head-p item "item")))
+          ((and (grp-p item) (not (head-p item "item")) (not (head-p item "ref")))
            (setf mode :active table (make-idx 0) offset (parse-offset c))))
     (let ((next (cpeek c))
           ref-type items)
@@ -1084,7 +1113,18 @@ second NEW of that name stays a duplicate."
                     index)))))))
 
 (defun same-val-types-p (a b)
-  (and (= (length a) (length b)) (every #'model-equal a b)))
+  "Lists A and B hold the same value types, type indices compared by value (the
+names they were written with ignored)."
+  (and (= (length a) (length b))
+       (every (lambda (x y)
+                (or (model-equal x y)
+                    (and (typep x 'ref-type) (typep y 'ref-type)
+                         (eq (ref-type-nullable x) (ref-type-nullable y))
+                         (let ((hx (ref-type-heap-type x))
+                               (hy (ref-type-heap-type y)))
+                           (and (typep hx 'idx) (typep hy 'idx)
+                                (eql (idx-value hx) (idx-value hy)))))))
+              a b)))
 
 (defun fill-type-use (entry spaces)
   (let* ((use (tu-entry-use entry))

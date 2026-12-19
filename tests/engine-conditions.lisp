@@ -12,6 +12,8 @@
     (wasm-indirect-call-type-mismatch wasm-trap "indirect call type mismatch")
     (wasm-undefined-element wasm-trap "undefined element")
     (wasm-uninitialized-element wasm-trap "uninitialized element")
+    (wasm-null-reference wasm-trap "null reference")
+    (wasm-null-function-reference wasm-trap "null function reference")
     (wasm-call-stack-exhausted wasm-exhaustion "call stack exhausted")
     (wasm-fuel-exhausted wasm-exhaustion "fuel exhausted"))
   "(class parent default-message) of every trap class.")

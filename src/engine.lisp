@@ -11,9 +11,11 @@ defaults of every call. Engines subclass it."))
 
 (defclass wasm-instance ()
   ((engine :initarg :engine :reader instance-engine)
-   (module :initarg :module :reader instance-module))
+   (module :initarg :module :reader instance-module)
+   (export-contexts :initform '() :accessor %instance-export-contexts))
   (:documentation "An instantiated module. Engines subclass it; the protocol fixes
-no index-space sizes."))
+no index-space sizes. INSTANTIATE records, per export name, the type context its
+extern's type indices refer to (the module that defined it)."))
 
 ;;; What an engine implements
 
@@ -145,42 +147,59 @@ WANTED has a max, PROVIDED has one and it is not larger."
                (type (and def (type-def-type def))))
           (cons (mapcar #'cdr (func-type-params type)) (func-type-results type))))))
 
-(defun extern-matches-p (import extern module)
+(defun extern-matches-p (import extern module &optional context)
+  "EXTERN matches IMPORT of MODULE. CONTEXT is the type context of EXTERN's type
+(the module that defined it), for type indices in its reference types. Functions
+and tables need the same type, an immutable global a subtype, a mutable one the
+same type."
   (and (typep extern 'wasm-extern)
        (eq (extern-kind extern) (import-kind import))
        (let ((desc (import-desc import))
              (have (extern-type extern)))
          (ecase (import-kind import)
            (:func
-            (func-types-equivalent-p
-             (import-func-signature import module)
-             (cons (mapcar #'cdr (func-type-params have)) (func-type-results have))))
+            (func-types-equivalent-across-p
+             (import-func-signature import module) module
+             (cons (mapcar #'cdr (func-type-params have)) (func-type-results have)) context))
            (:table
-            (and (same-types-p (list (table-ref-type desc)) (list (table-ref-type have)))
+            (and (same-types-across-p (list (table-ref-type desc)) module
+                                      (list (table-ref-type have)) context)
                  (limits-match-p (table-limits have) (table-limits desc))))
            (:memory
             (limits-match-p (memory-limits have) (memory-limits desc)))
            (:global
             (and (eq (not (global-mutable desc)) (not (global-mutable have)))
-                 (same-types-p (list (global-val-type desc)) (list (global-val-type have)))))))))
+                 (if (global-mutable desc)
+                     (same-types-across-p (list (global-val-type desc)) module
+                                          (list (global-val-type have)) context)
+                     (val-type-matches-across-p (global-val-type have) context
+                                                (global-val-type desc) module))))))))
 
 (defun provided-extern (imports import)
+  "Values: the extern IMPORTS provide for IMPORT (or NIL) and the type context of
+its type: what INSTANTIATE recorded for that export, else the providing
+instance's module; NIL for an alist provider."
   (let ((entry (assoc (import-module import) imports :test #'string=)))
     (when entry
-      (let ((provider (cdr entry)))
+      (let ((provider (cdr entry))
+            (name (import-name import)))
         (if (typep provider 'wasm-instance)
-            (instance-export provider (import-name import))
-            (cdr (assoc (import-name import) provider :test #'string=)))))))
+            (values (instance-export provider name)
+                    (let ((recorded (assoc name (%instance-export-contexts provider)
+                                           :test #'string=)))
+                      (if recorded (cdr recorded) (instance-module provider))))
+            (values (cdr (assoc name provider :test #'string=)) nil))))))
 
 (defun resolve-import (imports import module)
-  "The checked extern for IMPORT. Signals wasm-link-error with a USE-VALUE restart;
-the extern supplied is checked again."
-  (let ((extern (provided-extern imports import)))
+  "The checked extern for IMPORT, and the type context of its type. Signals
+wasm-link-error with a USE-VALUE restart; the extern supplied is checked again
+(with no type context)."
+  (multiple-value-bind (extern context) (provided-extern imports import)
     (loop
       (let ((message (cond ((null extern) "unknown import")
-                           ((not (extern-matches-p import extern module))
+                           ((not (extern-matches-p import extern module context))
                             "incompatible import type"))))
-        (unless message (return extern))
+        (unless message (return (values extern context)))
         (restart-case (error 'wasm-link-error :message message :import import :extern extern)
           (use-value (new)
             :report "Supply an extern for this import."
@@ -188,7 +207,22 @@ the extern supplied is checked again."
                            (format *query-io* "Extern (evaluated): ")
                            (force-output *query-io*)
                            (list (eval (read *query-io*))))
-            (setf extern new)))))))
+            (setf extern new context nil)))))))
+
+(defun export-contexts (module import-contexts)
+  "(name . context) for each export of MODULE: the context of the matched extern
+for a re-exported import (IMPORT-CONTEXTS in import order), else MODULE."
+  (let ((imports (module-imports module)))
+    (loop for export in (module-exports module)
+          collect (let* ((kind (export-kind export))
+                         (k (idx-value (export-index export)))
+                         (n -1)
+                         (imported (loop for import in imports
+                                         for context in import-contexts
+                                         when (and (eq (import-kind import) kind)
+                                                   (eql (incf n) k))
+                                           return (list context))))
+                    (cons (export-name export) (if imported (first imported) module))))))
 
 (defun instantiate (engine module &key imports (validate t))
   "Instantiate MODULE on ENGINE. VALIDATE runs validate-module first. IMPORTS: an
@@ -196,9 +230,14 @@ alist (module-name . provider), a provider a wasm-instance or an alist (name .
 extern); the first entry wins. Resolves every import (wasm-link-error), then
 calls ENGINE-INSTANTIATE."
   (when validate (validate-module module))
-  (engine-instantiate engine module
-                      (mapcar (lambda (import) (resolve-import imports import module))
-                              (module-imports module))))
+  (let* ((resolved (mapcar (lambda (import)
+                             (multiple-value-list (resolve-import imports import module)))
+                           (module-imports module)))
+         (instance (engine-instantiate engine module (mapcar #'first resolved))))
+    (when (typep instance 'wasm-instance)
+      (setf (%instance-export-contexts instance)
+            (export-contexts module (mapcar #'second resolved))))
+    instance))
 
 ;;; Calls
 

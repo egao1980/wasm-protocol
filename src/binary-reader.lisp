@@ -54,22 +54,41 @@
 ;;; Types and plain values
 
 (defun in-val-type (cur)
+  "A value type: a number type byte, the short funcref / externref, or 0x63 /
+0x64 and a heap type."
   (let* ((start (bin-cur-pos cur))
-         (designator (cdr (assoc (in-u8 cur) *val-type-bytes*))))
-    (unless designator (binary-error cur start "malformed value type"))
-    (make-val-type designator)))
+         (byte (peek-u8 cur)))
+    (if (member byte '(#x63 #x64))
+        (in-ref-type cur)
+        (let ((designator (cdr (assoc (in-u8 cur) *val-type-bytes*))))
+          (unless designator (binary-error cur start "malformed value type"))
+          (make-val-type designator)))))
+
+(defun in-heap-type (cur)
+  "A heap type, an s33: 0x70 func, 0x6F extern, or a type index."
+  (let* ((start (bin-cur-pos cur))
+         (n (in-leb cur 33 t)))
+    (cond ((= n -16) :func)
+          ((= n -17) :extern)
+          ((and (>= n 0) (<= n #xFFFFFFFF)) (new-idx n :type))
+          (t (binary-error cur start "malformed heap type")))))
 
 (defun in-ref-type (cur)
+  "A reference type: 0x70 funcref, 0x6F externref, 0x63 (nullable) or 0x64
+(non-null) and a heap type. 0x63 0x70 reads as funcref."
   (let* ((start (bin-cur-pos cur))
          (byte (in-u8 cur)))
     (case byte
       (#x70 (make-val-type :funcref))
       (#x6F (make-val-type :externref))
+      ((#x63 #x64) (make-instance 'ref-type :nullable (= byte #x63)
+                                            :heap-type (in-heap-type cur)))
       (t (binary-error cur start "malformed reference type")))))
 
-(defun in-limits (cur)
-  "Limits: a flag of *LIMITS-FLAGS*, then u64 bounds; i32 bounds above 2^32-1
-are too large."
+(defun in-limits (cur &key (i32-range-check t))
+  "Limits: a flag of *LIMITS-FLAGS*, then u64 bounds. With I32-RANGE-CHECK,
+i32 bounds above 2^32-1 are too large; tables pass NIL and leave the range
+to the validator."
   (let* ((start (bin-cur-pos cur))
          (row (rest (assoc (in-u8 cur) *limits-flags*))))
     (unless row (binary-error cur start "malformed limits flags"))
@@ -77,7 +96,7 @@ are too large."
       (flet ((bound ()
                (let* ((at (bin-cur-pos cur))
                       (n (in-u64 cur)))
-                 (when (and (eq address-type :i32) (> n #xFFFFFFFF))
+                 (when (and i32-range-check (eq address-type :i32) (> n #xFFFFFFFF))
                    (binary-error cur at "integer too large"))
                  n)))
         (let* ((minimum (bound))
@@ -115,7 +134,7 @@ are too large."
     (cond ((eql byte #x40)
            (in-u8 cur)
            (make-instance 'type-use))
-          ((and byte (assoc byte *val-type-bytes*))
+          ((and byte (or (assoc byte *val-type-bytes*) (member byte '(#x63 #x64))))
            (make-instance 'type-use :results (list (in-val-type cur))))
           (t
            (let ((index (in-leb cur 33 t)))
@@ -154,6 +173,7 @@ index, then a u64 offset."
     (:br-table (let ((labels (in-vec cur (lambda () (label-idx cur stack)))))
                  (append labels (list (label-idx cur stack)))))
     (:func (list (new-idx (in-u32 cur) :func)))
+    (:type (list (new-idx (in-u32 cur) :type)))
     (:local (list (new-idx (in-u32 cur) :local func)))
     (:global (list (new-idx (in-u32 cur) :global)))
     (:table (list (new-idx (in-u32 cur) :table)))
@@ -164,10 +184,7 @@ index, then a u64 offset."
                            (table (new-idx (in-u32 cur) :table)))
                       (list table use)))
     (:memarg (list (in-memarg cur)))
-    (:heap-type (let* ((at (bin-cur-pos cur))
-                       (heap (cdr (assoc (in-u8 cur) *heap-type-bytes*))))
-                  (unless heap (binary-error cur at "malformed reference type"))
-                  (list heap)))
+    (:heap-type (list (in-heap-type cur)))
     (:table-copy (let ((dst (new-idx (in-u32 cur) :table)))
                    (list dst (new-idx (in-u32 cur) :table))))
     (:table-init (let ((elem (new-idx (in-u32 cur) :elem)))
@@ -264,7 +281,7 @@ offset of the terminator."
     (let ((desc (ecase kind
                   (:func (make-instance 'func :type-use (type-use-for (in-u32 cur))))
                   (:table (let ((ref-type (in-ref-type cur)))
-                            (make-instance 'table :ref-type ref-type :limits (in-limits cur))))
+                            (make-instance 'table :ref-type ref-type :limits (in-limits cur :i32-range-check nil))))
                   (:memory (make-instance 'memory :limits (in-limits cur)))
                   (:global (let ((type (in-val-type cur)))
                              (make-instance 'global :val-type type
@@ -338,6 +355,19 @@ offset of the terminator."
                   (slot-value func 'body) (in-expr cur func))
             (setf (gethash func (rs-labelled *rs*)) (nreverse *labelled*))))))))
 
+(defun read-table (cur)
+  "A table of the table section: reftype limits, or 0x40 0x00 reftype limits
+expr (a table with an init expression)."
+  (let ((init-p (eql (peek-u8 cur) #x40)))
+    (when init-p
+      (in-u8 cur)
+      (let ((at (bin-cur-pos cur)))
+        (unless (zerop (in-u8 cur)) (binary-error cur at "malformed table"))))
+    (let* ((ref-type (in-ref-type cur))
+           (limits (in-limits cur :i32-range-check nil)))
+      (make-instance 'table :ref-type ref-type :limits limits
+                            :init (and init-p (in-expr cur))))))
+
 (defun read-section-fields (cur keyword)
   "Decode standard section KEYWORD; the fields it adds in field order."
   (ecase keyword
@@ -346,11 +376,7 @@ offset of the terminator."
     (:func (setf (rs-funcs *rs*)
                  (in-vec cur (lambda ()
                                (make-instance 'func :type-use (type-use-for (in-u32 cur)))))))
-    (:table (setf (rs-tables *rs*)
-                  (in-vec cur (lambda ()
-                                (let ((ref-type (in-ref-type cur)))
-                                  (make-instance 'table :ref-type ref-type
-                                                        :limits (in-limits cur)))))))
+    (:table (setf (rs-tables *rs*) (in-vec cur (lambda () (read-table cur)))))
     (:memory (setf (rs-memories *rs*)
                    (in-vec cur (lambda () (make-instance 'memory :limits (in-limits cur))))))
     (:global (setf (rs-globals *rs*)
@@ -595,6 +621,7 @@ offset of the terminator."
                (if (< k (length (elem-items field))) (nth k (elem-items field)) :none))
              :none))
       (4 (if (eq section :data) (data-offset field) :none))
+      (5 (if (eq section :table) (table-init field) :none))
       (t :none))))
 
 (defun comment-target (cur module customs)

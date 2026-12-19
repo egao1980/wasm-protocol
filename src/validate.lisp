@@ -96,7 +96,15 @@
 
 (defun check-table (ctx table mode)
   (declare (ignore mode))
-  (check-table-type ctx table))
+  (check-table-type ctx table)
+  (let ((type (table-ref-type table))
+        (init (table-init table)))
+    (cond (init (check-const-expression ctx init '(:init) type))
+          ((not (ref-type-nullable type))
+           ;; No init expression is ref.null of the heap type: not a value of a
+           ;; non-null type.
+           (invalid ctx "type mismatch" nil :expected (list type)
+                                            :actual (list (heap-ref-type (ref-type-heap-type type))))))))
 
 (defun check-memory (ctx memory mode)
   (declare (ignore mode))
@@ -110,7 +118,7 @@
           do (check-const-expression ctx item (list :item k) ref))
     (when (eq (elem-mode elem) :active)
       (let ((table (ctx-ref ctx :table (elem-table elem) nil)))
-        (unless (val-type-matches-p ref (table-ref-type table) (vctx-module ctx))
+        (unless (val-type-matches-p ref (table-ref-type table) (ctx-types ctx))
           (invalid ctx "type mismatch" nil :expected (list (table-ref-type table))
                                            :actual (list ref)))
         (check-const-expression ctx (elem-offset elem) '(:offset)
@@ -128,7 +136,8 @@
   (let ((sig (func-sig ctx func nil)))
     (check-expression ctx (func-body func) '(:body) (cdr sig)
                       :locals (coerce (append (car sig) (mapcar #'cdr (func-locals func)))
-                                      'simple-vector))))
+                                      'simple-vector)
+                      :param-count (length (car sig)))))
 
 (defun check-start (ctx start mode)
   (let ((sig (func-sig ctx (ctx-ref ctx :func (start-func start) nil) nil)))
@@ -149,8 +158,63 @@
                     thereis (and (not (eq other export)) (string= name (export-name other)))))
       (invalid ctx "duplicate export name" nil))))
 
+(defun check-heap-type (ctx type insn &optional (bound (length (ctx-types ctx))))
+  "A type index in value TYPE (or a bare heap type) below BOUND, else \"unknown
+type\"."
+  (let ((heap (if (typep type 'ref-type) (ref-type-heap-type type) type)))
+    (when (typep heap 'idx)
+      (let ((n (idx-value heap)))
+        (unless (and (integerp n) (< -1 n bound))
+          (invalid ctx "unknown type" insn))))))
+
+(defun check-field-types (ctx field mode)
+  "Every value type FIELD writes names a known type (3.0: type indices in heap
+types). Checked before anything else, as the reference interpreter checks types
+when it reads them. A type definition sees the types before it and itself."
+  (declare (ignore mode))
+  (labels ((vt (type &optional insn) (check-heap-type ctx type insn))
+           (use (use &optional insn)
+             (when use
+               (dolist (p (type-use-params use)) (vt (cdr p) insn))
+               (dolist (r (type-use-results use)) (vt r insn))))
+           (walk (instrs)
+             (dolist (insn instrs)
+               (let ((args (instruction-args insn)))
+                 (case (instruction-op insn)
+                   ((:block :loop :if) (use (instruction-block-type insn) insn))
+                   (:select (dolist (type (first args)) (vt type insn)))
+                   (:ref.null (when args (vt (first args) insn)))
+                   ((:call_ref :return_call_ref) (vt (make-instance 'ref-type :heap-type (first args)) insn))
+                   ((:call_indirect :return_call_indirect) (use (second args) insn))))
+               (walk (instruction-body insn))
+               (walk (instruction-else insn)))))
+    (typecase field
+      (type-def
+       (let* ((sig (type-def-type field))
+              (n (position field (ctx-types ctx)))
+              (bound (if n (1+ n) (length (ctx-types ctx)))))
+         (dolist (p (func-type-params sig)) (check-heap-type ctx (cdr p) nil bound))
+         (dolist (r (func-type-results sig)) (check-heap-type ctx r nil bound))))
+      (wasm-import
+       (let ((desc (import-desc field)))
+         (etypecase desc
+           (func (use (func-type-use desc)))
+           (table (vt (table-ref-type desc)))
+           (memory nil)
+           (global (vt (global-val-type desc))))))
+      (func (use (func-type-use field))
+            (dolist (l (func-locals field)) (vt (cdr l)))
+            (walk (func-body field)))
+      (global (vt (global-val-type field)) (walk (global-init field)))
+      (table (vt (table-ref-type field)) (walk (table-init field)))
+      (element-segment (vt (elem-ref-type field))
+                       (walk (elem-offset field))
+                       (dolist (item (elem-items field)) (walk item)))
+      (data-segment (walk (data-offset field))))))
+
 (defparameter *phases*
-  '((wasm-import . check-import)
+  '((t . check-field-types)
+    (wasm-import . check-import)
     (func . check-func-type)
     (global . check-global)
     (table . check-table)
@@ -185,11 +249,13 @@
 
 (defun validate-module (module)
   "Validate MODULE (WebAssembly 2.0 without SIMD, plus the 3.0 multiple memories,
-memory64 and table64). Returns MODULE, or signals WASM-VALIDATION-ERROR for the
-first error, in the reference interpreter's order. A handler that invokes
-SKIP-FIELD goes on with the next field."
+memory64, table64, tail calls and typed function references). Returns MODULE,
+or signals WASM-VALIDATION-ERROR for the first error, in the reference
+interpreter's order. A handler that invokes SKIP-FIELD goes on with the next
+field."
   (check-type module wasm-module)
-  (let ((fields (module-fields module)))
+  (let ((fields (module-fields module))
+        (*type-key-cache* (make-hash-table :test 'equal)))
     (check-fields (make-context fields module) fields :module)
     module))
 
@@ -202,9 +268,11 @@ empty stack (deepest first), and whether its end is unreachable. Without
 RESULTS, a branch to the outermost label or a return is an error."
   (declare (type list locals))
   (let ((ctx (make-context (and module (module-fields module)) module))
-        (end (if results-p results :unknown)))
+        (end (if results-p results :unknown))
+        (*type-key-cache* (make-hash-table :test 'equal)))
     (setf (vctx-inferring ctx) t
           (vctx-locals ctx) (coerce locals 'simple-vector)
+          (vctx-param-count ctx) (length locals)
           (vctx-return ctx) end)
     (push-frame ctx :func '() end '(:instructions))
     (check-sequence ctx instructions)
@@ -246,24 +314,25 @@ RESULTS, a branch to the outermost label or a return is an error."
        (eq (limits-address-type a) (limits-address-type b))))
 
 (defun type-changed-p (new old new-ctx old-ctx)
-  "True when redefinition NEW of OLD changes what OLD's users rely on."
-  (let ((module (vctx-module new-ctx)))
-    (typecase new
-      (wasm-import (or (not (eq (import-kind new) (import-kind old)))
-                       (type-changed-p (import-desc new) (import-desc old) new-ctx old-ctx)))
-      (func (let ((a (func-sig-or-nil new-ctx new))
-                  (b (func-sig-or-nil old-ctx old)))
-              (not (and a b (func-types-equivalent-p a b module)))))
-      (global (not (and (eq (and (global-mutable new) t) (and (global-mutable old) t))
-                        (same-types-p (list (global-val-type new)) (list (global-val-type old))
-                                      module))))
-      (table (not (and (same-types-p (list (table-ref-type new)) (list (table-ref-type old))
-                                     module)
-                       (limits-equal-p (table-limits new) (table-limits old)))))
-      (memory (not (limits-equal-p (memory-limits new) (memory-limits old))))
-      (type-def (not (func-types-equivalent-p (def-sig (type-def-type new))
-                                              (def-sig (type-def-type old)) module)))
-      (t nil))))
+  "True when redefinition NEW of OLD changes what OLD's users rely on. Each side's
+types are read in its own context."
+  (let ((mine (ctx-types new-ctx))
+        (theirs (and old-ctx (ctx-types old-ctx))))
+    (flet ((same (a b) (same-types-across-p (list a) mine (list b) theirs)))
+      (typecase new
+        (wasm-import (or (not (eq (import-kind new) (import-kind old)))
+                         (type-changed-p (import-desc new) (import-desc old) new-ctx old-ctx)))
+        (func (let ((a (func-sig-or-nil new-ctx new))
+                    (b (func-sig-or-nil old-ctx old)))
+                (not (and a b (func-types-equivalent-across-p a mine b theirs)))))
+        (global (not (and (eq (and (global-mutable new) t) (and (global-mutable old) t))
+                          (same (global-val-type new) (global-val-type old)))))
+        (table (not (and (same (table-ref-type new) (table-ref-type old))
+                         (limits-equal-p (table-limits new) (table-limits old)))))
+        (memory (not (limits-equal-p (memory-limits new) (memory-limits old))))
+        (type-def (not (func-types-equivalent-across-p (def-sig (type-def-type new)) mine
+                                                       (def-sig (type-def-type old)) theirs)))
+        (t nil)))))
 
 (defun field-references (field)
   "The (space . index) pairs FIELD refers to, read off the immediate kinds of
@@ -283,6 +352,7 @@ its instructions, its type uses and its own references."
                       (walk (instruction-body insn))
                       (walk (instruction-else insn)))
                      (:func (add :func (first args)))
+                     (:type (add :type (first args)))
                      (:global (add :global (first args)))
                      (:table (add :table (first args)))
                      (:elem (add :elem (first args)))
@@ -299,6 +369,7 @@ its instructions, its type uses and its own references."
         (wasm-import (when (eq (import-kind field) :func)
                        (use (func-type-use (import-desc field)))))
         (global (walk (global-init field)))
+        (table (walk (table-init field)))
         (element-segment (add :table (elem-table field))
                          (walk (elem-offset field))
                          (dolist (item (elem-items field)) (walk item)))
@@ -339,6 +410,7 @@ WASM-VALIDATION-ERROR; SKIP-FIELD goes on with the next field."
              (unless (eq (class-of new) (class-of old))
                (error "Cannot redefine ~A as ~A: different classes." old new)))
     (let* ((merged (merge-fields old-fields list replaces))
+           (*type-key-cache* (make-hash-table :test 'equal))
            (ctx (make-context merged module)))
       (check-fields ctx (append list (changed-dependents replaces module ctx list)) :fields)
       fields)))

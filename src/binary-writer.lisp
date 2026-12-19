@@ -11,11 +11,26 @@
 
 ;;; Plain values
 
+(defun out-heap-type (sink heap node)
+  "Heap type HEAP as an s33: 0x70 func, 0x6F extern, else its type index."
+  (cond ((typep heap 'idx)
+         (let ((n (idx-value heap)))
+           (unless (and (integerp n) (<= 0 n #xFFFFFFFF))
+             (encode-error node "heap type index ~S has no encoding" n))
+           (out-s sink n)))
+        ((rassoc heap *heap-type-bytes*)
+         (out-byte sink (car (rassoc heap *heap-type-bytes*))))
+        (t (encode-error node "heap type ~S has no encoding" heap))))
+
 (defun out-vt (sink type node)
+  "Value TYPE: its byte; funcref / externref short, other reference types 0x63
+(nullable) or 0x64 (non-null) and the heap type."
   (let ((designator (and type (val-type-designator type))))
-    (unless designator
-      (encode-error node "value type ~A has no 2.0 encoding" type))
-    (out-byte sink (car (rassoc designator *val-type-bytes*)))))
+    (cond (designator (out-byte sink (car (rassoc designator *val-type-bytes*))))
+          ((typep type 'ref-type)
+           (out-byte sink (if (ref-type-nullable type) #x63 #x64))
+           (out-heap-type sink (ref-type-heap-type type) node))
+          (t (encode-error node "value type ~A has no encoding" type)))))
 
 (defun out-ref-type (sink type node)
   (unless (typep type 'ref-type)
@@ -178,7 +193,7 @@ the type-use -> index table."
             (out-byte sink #x05)
             (out-instrs sink (instruction-else insn)))
           (out-byte sink #x0B))
-         ((:label :func :local :global :elem :data :table)
+         ((:label :func :local :global :elem :data :table :type)
           (out-idx sink (first args)))
          (:br-table
           (let ((labels (butlast args)))
@@ -188,10 +203,7 @@ the type-use -> index table."
           (out-u sink (type-index-of (second args) insn))
           (out-idx sink (first args)))
          (:memarg (out-memarg sink (first args) insn))
-         (:heap-type
-          (let ((byte (car (rassoc (first args) *heap-type-bytes*))))
-            (unless byte (encode-error insn "heap type ~S has no 2.0 encoding" (first args)))
-            (out-byte sink byte)))
+         (:heap-type (out-heap-type sink (first args) insn))
          (:table-copy (out-idx sink (first args)) (out-idx sink (second args)))
          (:table-init (out-idx sink (second args)) (out-idx sink (first args)))
          (:memory (out-idx sink (first args)))
@@ -457,6 +469,7 @@ the custom-section fields in written order."
               (typecase field
                 (func (exprs byte index 0 nil (func-body field)))
                 (global (exprs byte index 1 nil (global-init field)))
+                (table (exprs byte index 5 nil (table-init field)))
                 (element-segment
                  (exprs byte index 2 nil (elem-offset field))
                  (loop for item in (elem-items field)
@@ -550,8 +563,13 @@ the custom-section fields in written order."
                         (when tables
                           (out-section sink 4 (lambda (s)
                                                 (out-vec s tables (lambda (tb)
+                                                                    (when (table-init tb)
+                                                                      (out-byte s #x40)
+                                                                      (out-byte s 0))
                                                                     (out-ref-type s (table-ref-type tb) tb)
-                                                                    (out-limits s (table-limits tb))))))))
+                                                                    (out-limits s (table-limits tb))
+                                                                    (when (table-init tb)
+                                                                      (out-expr s (table-init tb)))))))))
                        (:memory
                         (when memories
                           (out-section sink 5 (lambda (s)

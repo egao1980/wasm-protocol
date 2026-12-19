@@ -4,37 +4,33 @@ test-system: wasm-protocol/tests
 brief: ../lane-cl-stack-wasm-3/docs/capabilities/wasm.md
 ---
 
-# WebAssembly 3.0, slice 1: multiple memories, 64-bit memories and tables (wasm-protocol#30)
+# WebAssembly 3.0, slice 3: typed function references (wasm-protocol#32)
 
-Implement the brief's section "WebAssembly 3.0, slice 1: multiple memories,
-64-bit memories and tables" in wasm-protocol (part of #4, epic cl-stack#946):
+Implement the brief's section "WebAssembly 3.0, slice 3: typed function
+references" in wasm-protocol (part of #4, epic cl-stack#946):
 
-- WAT reader and printer: memory indices on loads, stores and `memory.*`;
-  `i64` address types on memories and tables (fields, imports, inline data and
-  elem); 64-bit offsets.
-- Binary reader and writer: memarg bit 6 + memidx, memidx immediates on
-  `memory.*`, limits flags 0x04 / 0x05 (u64 limits); shared flags malformed.
-- Validator: any number of memories; address types for memory and table
-  instructions, `call_indirect`, data and element offsets; 3.0 bounds and
-  messages.
-- Snapshots: every memory and table; i64 offsets for 64-bit ones.
-- `.wast`: `(module definition …)` / `(module instance …)` commands.
-- Conformance (`conformance/`): `spec-fixture-directory` / `spec-fixture-files`
-  with `:suite` (`:wg-2.0` default, `:wg-3.0` recursive), `run-wast` names 3.0
-  files by relative path, skips `spec-superseded-commands` and reports them in
-  `wast-report-skipped`; runs `module-definition` / `module-instance`;
-  `spectest` gets `table64`. Both new symbols are already exported from
-  `conformance/package.lisp`.
+- Model: `ref-type-heap-type` `:func`, `:extern` or an `idx`; new `table-init`
+  slot (exported), NIL = null.
+- WAT reader and printer: `(ref null? ht)` value types, table init
+  expressions, `call_ref`, `return_call_ref`, `ref.as_non_null`, `br_on_null`,
+  `br_on_non_null`, `ref.null $t`; `funcref` / `externref` printed for the
+  nullable abstract types.
+- Binary reader and writer: 0x63 / 0x64 + s33 heap type, short 0x70 / 0x6F,
+  table 0x40 0x00 form, opcodes 0x14 0x15 0xD4 0xD5 0xD6.
+- Validator: subtyping, `ref.func` typed non-null, non-defaultable locals
+  (`"uninitialized local"`), non-null tables need init, the new instructions,
+  `"unknown type"` for bad heap type indices.
+- Engine protocol: traps `wasm-null-reference`, `wasm-null-function-reference`
+  (exported, under `wasm-trap`); import matching with subtyping; snapshots keep
+  table init expressions.
 
-Acceptance: `tests/spec-3.lisp` over the 66 frozen wg-3.0 files in
-`tests/fixtures/spec-3.0/` (references in `tests/fixtures/reference-3.0/`),
-`tests/memory64.lisp`, `tests/engine-runner-3.lisp`,
-`tests/snapshot-memory64.lisp`, and the adjusted 2.0 counts in
-`tests/validate-spec.lisp`, `tests/binary-spec.lisp`,
-`tests/engine-runner-spec.lisp`. Every existing test stays green.
+Acceptance: `tests/spec-3.lisp` over the 81 frozen wg-3.0 files (13 new),
+`tests/typed-refs.lisp`, the new rows in `tests/engine-conditions.lisp`, the
+counts in `tests/engine-runner-3.lisp` / `tests/engine-runner-spec.lisp`.
+Every existing test stays green.
 
 Do not edit `tests/` (fixtures included), this file or the brief. Version bump
-to 0.8.0 in the .asd and the README status line are part of the work.
+to 0.10.0 in the .asd and the README status line are part of the work.
 Lisp files: lisp-mcp edits only (mcp__lisp-code__*), live image through
 mcp__lisp-image__* with a connection named after your step; disconnect it
 (kill) when you finish.

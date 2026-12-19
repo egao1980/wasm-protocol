@@ -148,11 +148,12 @@ designator is an error."
                      (wasm-float kind value))
                     (t (type-mismatch)))))))
         (ref-type
-         (case (ref-type-heap-type vt)
-           (:func (if (or (eq value :null) (typep value 'function-extern))
-                      value
-                      (type-mismatch)))
-           (t value)))))))
+         (cond ((eq value :null)
+                (if (ref-type-nullable vt) value (type-mismatch)))
+               ((eq (ref-type-heap-type vt) :extern) value)
+               ;; :func or a type index: a function.
+               ((typep value 'function-extern) value)
+               (t (type-mismatch))))))))
 
 (defun wasm-value-equal (a b)
   "Integers by =, wasm-floats by kind and bits, everything else by EQL."

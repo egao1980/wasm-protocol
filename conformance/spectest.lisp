@@ -113,7 +113,11 @@ subdirectories.")
      (297 . "the zero byte expected is a memory index in WebAssembly 3.0"))
     ("binary-leb128.wast"
      (217 . "limits are u64 for 64-bit memories in WebAssembly 3.0")
-     (225 . "limits are u64 for 64-bit memories in WebAssembly 3.0")))
+     (225 . "limits are u64 for 64-bit memories in WebAssembly 3.0"))
+    ("table.wast"
+     (27 . "a table size past 2^32-1 reads in WebAssembly 3.0 (invalid: table size)")
+     (31 . "a table size past 2^32-1 reads in WebAssembly 3.0 (invalid: table size)")
+     (35 . "a table size past 2^32-1 reads in WebAssembly 3.0 (invalid: table size)")))
   "wg-2.0 file name -> ((line . reason) ...), in script order: the commands
 WebAssembly 3.0 makes valid or well-formed.")
 
