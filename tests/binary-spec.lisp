@@ -15,10 +15,12 @@ assert_malformed, LINE as read-wast reports it."
 
 (defun binary-commands (path malformed)
   "The (module binary ...) commands of PATH under assert_malformed (MALFORMED true)
-or not."
+or not, without the 2.0 commands WebAssembly 3.0 changed."
   (loop for c in (read-wast path)
         when (and (eq :binary (wast-command-module-form c))
-                  (eq (and malformed t) (eq :assert-malformed (wast-command-kind c))))
+                  (eq (and malformed t) (eq :assert-malformed (wast-command-kind c)))
+                  (not (assoc (wast-command-line c)
+                              (wasm-protocol/conformance:spec-superseded-commands path))))
           collect c))
 
 (defun report (path failures what)
@@ -102,4 +104,4 @@ or not."
                                   (cons (wast-command-line c) condition)
                                   (wast-command-line c)))))
         (ok (null failures) (report path failures "assert_malformed binary not signalled"))))
-    (ok (= 719 total) (format nil "~D malformed binary modules" total))))
+    (ok (= 709 total) (format nil "~D malformed binary modules (10 superseded by 3.0)" total))))

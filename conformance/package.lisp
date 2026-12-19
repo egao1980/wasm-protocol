@@ -7,6 +7,6 @@
    #:wast-report-total #:wast-report-failures #:wast-report-summary
    #:wast-failure #:wast-failure-line #:wast-failure-kind #:wast-failure-reason
    ;; spectest and the frozen spec suite
-   #:make-spectest #:spec-fixture-directory #:spec-fixture-files))
+   #:make-spectest #:spec-fixture-directory #:spec-fixture-files #:wast-report-skipped #:spec-superseded-commands))
 
 (in-package #:wasm-protocol/conformance)
