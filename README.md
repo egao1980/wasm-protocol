@@ -4,6 +4,22 @@ WebAssembly modules as Common Lisp data. You can read the text format (WAT) into
 
 It also defines the generic functions a WebAssembly engine implements: instantiate a module, call its functions, read its memory, and stop in a debugger when something goes wrong. This package does not run code itself. The engine is [wasm-backend-lisp](https://github.com/egao1980/wasm-backend-lisp), an interpreter written in Lisp.
 
+## Read large binaries
+
+Version 0.19.0 can decode defined functions directly into compact sequences. The default reader still returns ordinary instruction lists.
+
+```lisp
+(let* ((module (stack-wasm:read-wasm #p"app.wasm" :compact t))
+       (function (first (stack-wasm:module-funcs module))))
+  (stack-wasm:validate-module module)
+  (when function
+    (let ((body (stack-wasm:func-code function)))
+      (dotimes (i (stack-wasm:code-length body))
+        (format t "~D  ~A~%" i (stack-wasm:code-values body i))))))
+```
+
+Validation uses the same rules and error paths for both formats. It reads compact code by position and materializes the offending instruction on error. The public `func-body` reader still returns a list on demand. Initializers and segment expressions retain their usual representation. Treat code and its operands as read-only. See [code access and invariants](COMPACT-CODE.md) for nested sequences and [the executable comparison](https://github.com/egao1980/cl-stack-demos/tree/main/harness/wasm#direct-binary-loading-and-validation) for CPython and Brotli.
+
 ## Why it exists
 
 I want a WebAssembly session that behaves like a Lisp image. When a function fails, the call stops with its stack still there, I fix the function and carry on. When I'm done, the session saves as a plain `.wasm` file any runtime can load.

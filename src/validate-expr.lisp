@@ -314,7 +314,9 @@ field and position CTX is at."
          :message message
          :field (vctx-field ctx)
          :index (field-index ctx (vctx-field ctx))
-         :instruction insn
+         :instruction (if (typep insn 'code-cursor)
+                          (multiple-value-call #'expand-instruction (instruction-values insn))
+                          insn)
          :path (current-path ctx)
          :expected expected
          :actual (remove '%bottom actual)))
@@ -537,11 +539,11 @@ source memory."
 
 (defun check-sequence (ctx instrs)
   (let ((frame (top-frame ctx)))
-    (loop for insn in instrs
-          for i from 0
-          do (setf (frame-pos frame) i)
-             (check-instruction ctx insn))
-    (setf (frame-pos frame) (length instrs))))
+    (setf (frame-pos frame) 0)
+    (walk-code (lambda (insn)
+                 (check-instruction ctx insn)
+                 (incf (frame-pos frame)))
+               instrs)))
 
 (defun check-block (ctx kind sig body prefix)
   (push-frame ctx kind (car sig) (cdr sig) prefix)

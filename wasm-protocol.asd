@@ -1,5 +1,5 @@
 (defsystem "wasm-protocol"
-  :version "0.18.0"
+  :version "0.19.0"
   :description "WebAssembly modules as Lisp data for cl-stack: module model, WAT text with comments, binary format, validator, engine protocol"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -12,6 +12,7 @@
                (:file "lexer")
                (:file "model")
                (:file "ops")
+               (:file "compact-code")
                (:file "numbers")
                (:file "parser")
                (:file "printer")
