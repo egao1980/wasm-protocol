@@ -22,7 +22,9 @@
   (data-count-use nil)
   (fixups '())
   (labelled (make-hash-table :test 'eq))
-  (module-name nil))
+  (module-name nil)
+  compact
+  (index-pools (make-hash-table :test 'eq)))
 
 (defvar *rs* nil "The reader state.")
 (defvar *labelled* nil "Block instructions of the expression being read, newest first.")
@@ -33,6 +35,18 @@
 
 (defun new-idx (value space &optional aux)
   (fixup (make-idx value) space aux))
+
+(defun code-idx (arm value space &optional aux)
+  "Share a compact operand and its name fixup within its scope. AUX is
+the owning function for a local or the actual target for a label."
+  (if arm
+      (let* ((pools (rs-index-pools *rs*))
+             (scope (or aux space))
+             (pool (or (gethash scope pools)
+                       (setf (gethash scope pools) (make-hash-table)))))
+        (or (gethash value pool)
+            (setf (gethash value pool) (new-idx value space aux))))
+      (new-idx value space aux)))
 
 ;;; Sources
 
@@ -137,12 +151,12 @@ it is not a function type)."
              (when (minusp index) (binary-error cur start "malformed block type"))
              (type-use-for index))))))
 
-(defun in-memory-size-idx (cur)
+(defun in-memory-size-idx (cur &optional arm)
   "The memory index of memory.size / memory.grow / memory.fill; the validator
 checks it."
-  (new-idx (in-u32 cur) :memory))
+  (code-idx arm (in-u32 cur) :memory))
 
-(defun in-memarg (cur)
+(defun in-memarg (cur &optional arm)
   "Flags (bit 6: a memory index follows; low bits: log2 alignment), the memory
 index, then a u64 offset."
   (let* ((start (bin-cur-pos cur))
@@ -150,89 +164,94 @@ index, then a u64 offset."
          (align (ldb (byte 6 0) flags)))
     (when (>= flags #x80)
       (binary-error cur start "malformed memop flags"))
-    (let ((memory (if (logbitp 6 flags) (in-u32 cur) 0)))
-      (make-instance 'memarg :offset (in-u64 cur) :align (ash 1 align)
-                             :memory (new-idx memory :memory)))))
+    (let* ((memory (if (logbitp 6 flags) (in-u32 cur) 0))
+           (offset (in-u64 cur)))
+      (if (and arm (zerop memory))
+          (progn
+            (unless (code-arm-memory-zero arm)
+              (setf (code-arm-memory-zero arm) (code-idx arm 0 :memory)))
+            (logior align (ash offset 6)))
+          (make-instance 'memarg :offset offset :align (ash 1 align)
+                                 :memory (code-idx arm memory :memory))))))
 
-(defun label-idx (cur stack)
+(defun label-idx (cur stack &optional arm)
   (let ((depth (in-u32 cur)))
-    (new-idx depth :label (nth depth stack))))
+    (code-idx arm depth :label (nth depth stack))))
 
 (defun note-data-count-use (start)
   (unless (rs-data-count-use *rs*)
     (setf (rs-data-count-use *rs*) start)))
 
-(defun in-immediates (cur info stack func start &optional sub)
-  (ecase (op-info-imm info)
-    (:none '())
-    (:label (list (label-idx cur stack)))
-    (:br-table (let ((labels (in-vec cur (lambda () (label-idx cur stack)))))
-                 (append labels (list (label-idx cur stack)))))
-    (:func (list (new-idx (in-u32 cur) :func)))
-    (:type (list (new-idx (in-u32 cur) :type)))
-    (:tag (list (new-idx (in-u32 cur) :tag)))
-    (:local (list (new-idx (in-u32 cur) :local func)))
-    (:global (list (new-idx (in-u32 cur) :global)))
-    (:table (list (new-idx (in-u32 cur) :table)))
-    (:elem (list (new-idx (in-u32 cur) :elem)))
-    (:data (note-data-count-use start)
-           (list (new-idx (in-u32 cur) :data)))
-    (:call-indirect (let* ((use (type-use-for (in-u32 cur)))
-                           (table (new-idx (in-u32 cur) :table)))
-                      (list table use)))
-    (:memarg (list (in-memarg cur)))
-    (:memarg-lane (let ((memarg (in-memarg cur))) (list memarg (in-u8 cur))))
-    (:v128 (list (in-fixed cur 16)))
-    (:lane (list (in-u8 cur)))
-    (:shuffle (list (loop repeat 16 collect (in-u8 cur))))
-    (:heap-type (list (in-heap-type cur)))
-    (:table-copy (let ((dst (new-idx (in-u32 cur) :table)))
-                   (list dst (new-idx (in-u32 cur) :table))))
-    (:table-init (let ((elem (new-idx (in-u32 cur) :elem)))
-                   (list (new-idx (in-u32 cur) :table) elem)))
-    (:memory (list (in-memory-size-idx cur)))
-    (:memory-copy (let ((dst (new-idx (in-u32 cur) :memory)))
-                    (list dst (new-idx (in-u32 cur) :memory))))
-    (:memory-init (note-data-count-use start)
-                  (let ((data (new-idx (in-u32 cur) :data)))
-                    (list (new-idx (in-u32 cur) :memory) data)))
-    (:type-field (let ((type (new-idx (in-u32 cur) :type)))
-                   (list type (new-idx (in-u32 cur) :field type))))
-    (:type-n (let ((type (new-idx (in-u32 cur) :type)))
-               (list type (in-u32 cur))))
-    (:type-data (when func (note-data-count-use start)) ; a constant expression: no data count needed
-                (let ((type (new-idx (in-u32 cur) :type)))
-                  (list type (new-idx (in-u32 cur) :data))))
-    (:type-elem (let ((type (new-idx (in-u32 cur) :type)))
-                  (list type (new-idx (in-u32 cur) :elem))))
-    (:type-type (let ((dst (new-idx (in-u32 cur) :type)))
-                  (list dst (new-idx (in-u32 cur) :type))))
-    (:ref-type (list (make-instance 'ref-type :nullable (oddp sub) :heap-type (in-heap-type cur))))
-    (:br-cast (let* ((at (bin-cur-pos cur))
-                     (flags (in-u8 cur)))
-                (when (> flags 3) (binary-error cur at "malformed cast flags"))
-                (let* ((label (label-idx cur stack))
-                       (h1 (in-heap-type cur))
-                       (h2 (in-heap-type cur)))
-                  (list label
-                        (make-instance 'ref-type :nullable (logbitp 0 flags) :heap-type h1)
-                        (make-instance 'ref-type :nullable (logbitp 1 flags) :heap-type h2)))))
-    (:i32 (list (in-leb cur 32 t)))
-    (:i64 (list (in-leb cur 64 t)))
-    (:f32 (list (in-fixed cur 4)))
-    (:f64 (list (in-fixed cur 8)))))
+(defun in-immediates (cur info stack func start &optional sub arm)
+  (flet ((scalar (value) (if arm value (list value))))
+    (ecase (op-info-imm info)
+      (:none '())
+      (:label (scalar (label-idx cur stack arm)))
+      (:br-table (let ((labels (in-vec cur (lambda () (label-idx cur stack)))))
+                   (append labels (list (label-idx cur stack)))))
+      ((:func :type :tag :local :global :table :elem :data)
+       (let ((space (op-info-imm info)))
+         (when (eq space :data) (note-data-count-use start))
+         (scalar (code-idx arm (in-u32 cur) space (and (eq space :local) func)))))
+      (:call-indirect (let* ((use (type-use-for (in-u32 cur)))
+                             (table (new-idx (in-u32 cur) :table)))
+                        (list table use)))
+      (:memarg (scalar (in-memarg cur arm)))
+      (:memarg-lane (let ((memarg (in-memarg cur))) (list memarg (in-u8 cur))))
+      (:v128 (scalar (in-fixed cur 16)))
+      (:lane (scalar (in-u8 cur)))
+      (:shuffle (list (loop repeat 16 collect (in-u8 cur))))
+      (:heap-type (scalar (in-heap-type cur)))
+      (:table-copy (let ((dst (new-idx (in-u32 cur) :table)))
+                     (list dst (new-idx (in-u32 cur) :table))))
+      (:table-init (let ((elem (new-idx (in-u32 cur) :elem)))
+                     (list (new-idx (in-u32 cur) :table) elem)))
+      (:memory (scalar (in-memory-size-idx cur arm)))
+      (:memory-copy (let ((dst (new-idx (in-u32 cur) :memory)))
+                      (list dst (new-idx (in-u32 cur) :memory))))
+      (:memory-init (note-data-count-use start)
+                    (let ((data (new-idx (in-u32 cur) :data)))
+                      (list (new-idx (in-u32 cur) :memory) data)))
+      (:type-field (let ((type (new-idx (in-u32 cur) :type)))
+                     (list type (new-idx (in-u32 cur) :field type))))
+      (:type-n (let ((type (new-idx (in-u32 cur) :type)))
+                 (list type (in-u32 cur))))
+      (:type-data (when func (note-data-count-use start)) ; a constant expression: no data count needed
+                  (let ((type (new-idx (in-u32 cur) :type)))
+                    (list type (new-idx (in-u32 cur) :data))))
+      (:type-elem (let ((type (new-idx (in-u32 cur) :type)))
+                    (list type (new-idx (in-u32 cur) :elem))))
+      (:type-type (let ((dst (new-idx (in-u32 cur) :type)))
+                    (list dst (new-idx (in-u32 cur) :type))))
+      (:ref-type (list (make-instance 'ref-type :nullable (oddp sub) :heap-type (in-heap-type cur))))
+      (:br-cast (let* ((at (bin-cur-pos cur))
+                       (flags (in-u8 cur)))
+                  (when (> flags 3) (binary-error cur at "malformed cast flags"))
+                  (let* ((label (label-idx cur stack))
+                         (h1 (in-heap-type cur))
+                         (h2 (in-heap-type cur)))
+                    (list label
+                          (make-instance 'ref-type :nullable (logbitp 0 flags) :heap-type h1)
+                          (make-instance 'ref-type :nullable (logbitp 1 flags) :heap-type h2)))))
+      (:i32 (scalar (in-leb cur 32 t)))
+      (:i64 (scalar (in-leb cur 64 t)))
+      (:f32 (scalar (in-fixed cur 4)))
+      (:f64 (scalar (in-fixed cur 8))))))
 
 (defun in-instrs (cur stack func)
-  "Instructions up to END or ELSE. Values: the list, :END or :ELSE, and the
-offset of the terminator."
-  (let ((out '()))
-    (loop
-      (let* ((start (bin-cur-pos cur))
-             (byte (in-u8 cur)))
-        (case byte
-          (#x0B (return (values (nreverse out) :end start)))
-          (#x05 (return (values (nreverse out) :else start)))
-          (t (push (in-instr cur byte start stack func) out)))))))
+  "Instructions up to END or ELSE. Return the code, terminator and its offset."
+  (let ((compact (and func (rs-compact *rs*)))
+        (arm nil)
+        (out '()))
+    (loop for start = (bin-cur-pos cur)
+          for byte = (in-u8 cur)
+          do (case byte
+               ((#x0B #x05)
+                (return (values (or arm (nreverse out))
+                                (if (= byte #x0B) :end :else) start)))
+               (t (when (and compact (null arm)) (setf arm (make-code-arm)))
+                  (let ((insn (in-instr cur byte start stack func arm)))
+                    (unless arm (push insn out))))))))
 
 (defun in-catch (cur stack)
   "A try_table catch clause; its label is a depth in STACK, the label context
@@ -245,7 +264,7 @@ outside the try_table."
       ((2 3) (list (if (= byte 2) :catch_all :catch_all_ref) (label-idx cur stack)))
       (t (binary-error cur at "malformed catch clause")))))
 
-(defun in-instr (cur byte start stack func)
+(defun in-instr (cur byte start stack func &optional arm)
   (let* ((sub nil)
          (info (cond ((= byte #xFC) (gethash (in-u32 cur) *op-by-fc*))
                      ((= byte #xFD) (gethash (in-u32 cur) *op-by-fd*))
@@ -253,39 +272,36 @@ outside the try_table."
                      ((= byte #x1C) (find-op "select"))
                      (t (aref *op-by-byte* byte)))))
     (unless info (binary-error cur start "illegal opcode ~2,'0X" byte))
-    (case (op-info-imm info)
-      ((:block :loop :if)
-       (let ((insn (make-instance 'instruction :op (op-info-keyword info)
-                                               :block-type (in-block-type cur))))
-         (push insn *labelled*)
-         (let ((inner (cons insn stack)))
+    (let ((op (op-info-keyword info))
+          (kind (op-info-imm info)))
+      (case kind
+        ((:block :loop :if :try-table)
+         (let* ((use (in-block-type cur))
+                (try (eq kind :try-table))
+                (bt (and (or (not try) (type-use-index use) (type-use-results use)) use))
+                ;; Catches are relative to the enclosing stack.
+                (args (when try (list (in-vec cur (lambda () (in-catch cur stack))))))
+                (insn (if arm
+                          (make-instance 'code-control :block-type bt :args args)
+                          (make-instance 'instruction :op op :block-type bt :args args)))
+                (inner (cons insn stack)))
+           (push insn *labelled*)
+           (when arm (arm-push arm op insn))
            (multiple-value-bind (body end at) (in-instrs cur inner func)
              (setf (slot-value insn 'body) body)
              (when (eq end :else)
-               (unless (eq (op-info-keyword info) :if)
-                 (binary-error cur at "else outside if"))
+               (unless (eq op :if) (binary-error cur at "else outside if"))
                (multiple-value-bind (else end2 at2) (in-instrs cur inner func)
                  (when (eq end2 :else) (binary-error cur at2 "else outside if"))
-                 (setf (slot-value insn 'else) else)))))
-         insn))
-      (:try-table
-       (let* ((use (in-block-type cur))
-              (bt (and (or (type-use-index use) (type-use-results use)) use))
-              (catches (in-vec cur (lambda () (in-catch cur stack))))
-              (insn (make-instance 'instruction :op :try_table :block-type bt
-                                                :args (list catches))))
-         (push insn *labelled*)
-         (multiple-value-bind (body end at) (in-instrs cur (cons insn stack) func)
-           (when (eq end :else) (binary-error cur at "else outside if"))
-           (setf (slot-value insn 'body) body))
-         insn))
-      (:select
-       (make-instance 'instruction :op :select
-                                   :args (if (= byte #x1C)
-                                             (list (in-vec cur (lambda () (in-val-type cur))))
-                                             '())))
-      (t (make-instance 'instruction :op (op-info-keyword info)
-                                     :args (in-immediates cur info stack func start sub))))))
+                 (setf (slot-value insn 'else) else))))
+           insn))
+        (t
+         (let ((args (if (eq kind :select)
+                         (when (= byte #x1C) (list (in-vec cur (lambda () (in-val-type cur)))))
+                         (in-immediates cur info stack func start sub arm))))
+           (if arm
+               (arm-push arm op args)
+               (make-instance 'instruction :op op :args args))))))))
 
 (defun in-expr (cur &optional func)
   "An expression ending in END at its top level."
@@ -672,7 +688,7 @@ expr (a table with an init expression)."
           do (setf (slot-value idx 'name)
                    (case space
                      (:func (let ((f (nth-or-nil value funcs))) (and f (func-name f))))
-                     (:label (and (typep aux 'instruction) (instruction-label aux)))
+                     (:label (and (typep aux '(or instruction code-control)) (instruction-label aux)))
                      (:field (let* ((types (rs-types *rs*))
                                     (n (idx-value aux))
                                     (def (and (integerp n) (nth-or-nil n types)))
@@ -688,12 +704,20 @@ expr (a table with an init expression)."
 ;;; The comments section
 
 (defun preorder-nth (instrs n)
+  "Resolve a comment target without materializing compact instructions."
   (let ((i -1))
-    (labels ((walk (list)
-               (dolist (insn list)
-                 (when (= (incf i) n) (return-from preorder-nth insn))
-                 (walk (instruction-body insn))
-                 (walk (instruction-else insn)))))
+    (labels ((children (insn)
+               (walk (instruction-body insn))
+               (walk (instruction-else insn)))
+             (walk (code)
+               (if (code-arm-p code)
+                   (dotimes (p (code-length code))
+                     (when (= (incf i) n) (return-from preorder-nth (cons code p)))
+                     (let ((payload (aref (code-arm-payloads code) p)))
+                       (when (typep payload 'code-control) (children payload))))
+                   (dolist (insn code)
+                     (when (= (incf i) n) (return-from preorder-nth insn))
+                     (children insn)))))
       (walk instrs)
       nil)))
 
@@ -713,10 +737,10 @@ expr (a table with an init expression)."
     (:data (rs-datas *rs*))))
 
 (defun comment-expr (cur section field)
-  "The instruction list the expr byte names for FIELD of SECTION, or :NONE."
+  "The code the expr byte names for FIELD of SECTION, or :NONE."
   (let ((expr (in-u8 cur)))
     (case expr
-      (0 (if (eq section :func) (func-body field) :none))
+      (0 (if (eq section :func) (func-code field) :none))
       (1 (if (eq section :global) (global-init field) :none))
       (2 (if (eq section :elem) (elem-offset field) :none))
       (3 (if (eq section :elem)
@@ -767,8 +791,10 @@ expr (a table with an init expression)."
                       (node (comment-target cur module customs))
                       (slot (in-u8 cur)))
                  (unless (or (< slot 2)
-                             (and (= slot 2) (typep node 'instruction)
-                                  (eq :if (instruction-op node))))
+                             (and (= slot 2)
+                                  (eq :if (typecase node
+                                            (instruction (instruction-op node))
+                                            (cons (aref (code-arm-ops (car node)) (cdr node)))))))
                    (binary-error cur at "bad comment slot ~D" slot))
                  (when (member (cons node slot) seen :test #'equal)
                    (binary-error cur at "repeated comment target"))
@@ -778,11 +804,13 @@ expr (a table with an init expression)."
 
 (defun apply-comments (entries)
   (loop for (node slot comments) in entries
-        do (setf (slot-value node (ecase slot
-                                    (0 'comments)
-                                    (1 'trailing-comments)
-                                    (2 'else-trailing-comments)))
-                 comments)))
+        do (if (consp node)
+               (set-arm-comments (car node) (cdr node) slot comments)
+               (setf (slot-value node (ecase slot
+                                        (0 'comments)
+                                        (1 'trailing-comments)
+                                        (2 'else-trailing-comments)))
+                     comments))))
 
 ;;; Entry points
 
@@ -796,13 +824,15 @@ expr (a table with an init expression)."
     (binary-error cur 4 "unknown binary version"))
   (setf (bin-cur-pos cur) 8))
 
-(defun read-wasm (source &key (names t) (comments t))
+(defun read-wasm (source &key (names t) (comments t) compact)
   "Read SOURCE (an octet vector, a binary input stream read to its end, or a
 pathname) as a WebAssembly (3.0) binary module. NAMES applies the name section,
-COMMENTS the cl-stack.comments section; otherwise they stay custom-section fields."
+COMMENTS the cl-stack.comments section; otherwise they stay custom-section fields.
+With COMPACT true, decode function bodies directly into opaque code. Use
+FUNC-CODE to traverse them or FUNC-BODY to request an instruction tree."
   (let* ((octets (source-octets source))
          (cur (make-bin-cur octets 0 (length octets)))
-         (*rs* (make-rstate :cur cur))
+         (*rs* (make-rstate :cur cur :compact compact))
          (*custom-section-name* nil))
     (read-header cur octets)
     (read-sections cur)

@@ -29,6 +29,9 @@
    #:type-def #:type-def-name #:type-def-type #:type-def-final
    #:type-def-supertypes
    #:func #:func-name #:func-type-use #:func-locals #:func-body
+   #:func-code
+   #:code-length
+   #:code-values
    #:table #:table-name #:table-limits #:table-ref-type
    #:memory #:memory-name #:memory-limits
    #:global #:global-name #:global-val-type #:global-mutable #:global-init
