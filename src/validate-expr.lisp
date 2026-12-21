@@ -382,7 +382,7 @@ it has an index, else its inline params and results."
 
 (defun frame-values (ctx frame)
   "The operands of FRAME, bottom first (the bottom type included)."
-  (reverse (subseq (vctx-stack ctx) 0 (frame-count ctx frame))))
+  (nreverse (subseq (vctx-stack ctx) 0 (frame-count ctx frame))))
 
 (defun push-validated-type (ctx type)
   (push type (vctx-stack ctx))
@@ -431,7 +431,7 @@ sequence, a missing operand of a known type becomes a param."
          (n (length expected))
          (avail (min n (frame-count ctx frame)))
          (missing (- n avail))
-         (taken (reverse (subseq (vctx-stack ctx) 0 avail))))
+         (taken (nreverse (subseq (vctx-stack ctx) 0 avail))))
     (unless (every (lambda (a e) (fits-p ctx a e)) taken (nthcdr missing expected))
       (invalid ctx "type mismatch" insn :expected expected :actual taken))
     (when (plusp missing)

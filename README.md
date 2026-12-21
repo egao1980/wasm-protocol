@@ -6,7 +6,7 @@ It also defines the generic functions a WebAssembly engine implements: instantia
 
 ## Read large binaries
 
-Version 0.20.0 decodes functions into immutable compact sequences when you pass `:compact t`. The Lisp backend can execute the same arrays directly. The default reader still returns ordinary instruction lists.
+Version 0.21.0 decodes functions into immutable compact sequences when you pass `:compact t`. The Lisp backend can execute the same arrays directly. The default reader still returns ordinary instruction lists. During instantiation the type assignment pass reads block signatures and indirect calls directly, without allocating argument lists for scalar instructions. See the [allocation measurements](https://github.com/egao1980/cl-stack-demos/tree/main/harness/wasm#allocation-by-phase).
 
 ```lisp
 (let* ((module (stack-wasm:read-wasm #p"app.wasm" :compact t))

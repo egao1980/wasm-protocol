@@ -121,15 +121,17 @@ implicit type; and the type-use -> index table."
                            (idx-value (type-use-index use))
                            (index-of (mapcar #'cdr (type-use-params use))
                                      (type-use-results use))))))
-             (visit-body (instrs) (walk-code #'visit-insn instrs))
-             (visit-insn (insn)
-               (case (instruction-op insn)
+             (visit-body (instrs)
+               ;; Only the signature matters. In particular, leave scalar
+               ;; compact operands unboxed throughout this preorder walk.
+               (walk-immediates #'visit-insn instrs :recursive t))
+             (visit-insn (op first second insn)
+               (declare (ignore first))
+               (case op
                  ((:block :loop :if :try_table)
                   (let ((bt (instruction-block-type insn)))
-                    (unless (short-block-type-p bt) (visit-use bt)))
-                  (visit-body (instruction-body insn))
-                  (visit-body (instruction-else insn)))
-                 ((:call_indirect :return_call_indirect) (visit-use (second (instruction-args insn)))))))
+                    (unless (short-block-type-p bt) (visit-use bt))))
+                 ((:call_indirect :return_call_indirect) (visit-use second)))))
       (dolist (field fields)
         (typecase field
           (wasm-import (case (import-kind field)
