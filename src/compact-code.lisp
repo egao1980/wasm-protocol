@@ -113,24 +113,29 @@ trailing comments. Treat all values as immutable."))
    (trailing :reader node-trailing-comments)
    (else-trailing :reader instruction-else-trailing-comments)))
 
+;; Specializing on the cursor lets CLOS resolve its slot locations once
+;; per sequence. Each recursive arm gets a distinct cursor.
+(defmethod visit-compact-arm ((cursor code-cursor) function code)
+  (dotimes (i (code-length code))
+    (multiple-value-bind (op args use body else label comments trailing else-trailing)
+        (code-values code i)
+      (setf (slot-value cursor 'op) op
+            (slot-value cursor 'args) args
+            (slot-value cursor 'block-type) use
+            (slot-value cursor 'body) body
+            (slot-value cursor 'else) else
+            (slot-value cursor 'label) label
+            (slot-value cursor 'comments) comments
+            (slot-value cursor 'trailing) trailing
+            (slot-value cursor 'else-trailing) else-trailing)
+      (funcall function cursor))))
+
 (defun walk-code (function code)
   "Visit each direct instruction in order. FUNCTION must not retain its argument."
-  (if (listp code)
-      (mapc function code)
-      (let ((cursor (make-instance 'code-cursor)))
-        (dotimes (i (code-length code))
-          (multiple-value-bind (op args use body else label comments trailing else-trailing)
-              (code-values code i)
-            (setf (slot-value cursor 'op) op
-                  (slot-value cursor 'args) args
-                  (slot-value cursor 'block-type) use
-                  (slot-value cursor 'body) body
-                  (slot-value cursor 'else) else
-                  (slot-value cursor 'label) label
-                  (slot-value cursor 'comments) comments
-                  (slot-value cursor 'trailing) trailing
-                  (slot-value cursor 'else-trailing) else-trailing)
-            (funcall function cursor))))))
+  (when code
+    (if (listp code)
+        (mapc function code)
+        (visit-compact-arm (make-instance 'code-cursor) function code))))
 
 (defmethod func-code ((func func))
   (let ((body (slot-value func 'body)))
