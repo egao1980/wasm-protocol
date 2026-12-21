@@ -384,10 +384,12 @@ it has an index, else its inline params and results."
   "The operands of FRAME, bottom first (the bottom type included)."
   (reverse (subseq (vctx-stack ctx) 0 (frame-count ctx frame))))
 
+(defun push-validated-type (ctx type)
+  (push type (vctx-stack ctx))
+  (incf (vctx-depth ctx)))
+
 (defun push-types (ctx types)
-  (dolist (type types)
-    (push type (vctx-stack ctx))
-    (incf (vctx-depth ctx))))
+  (dolist (type types) (push-validated-type ctx type)))
 
 (defun push-frame (ctx kind start end prefix)
   (let ((frame (make-frame kind start end (vctx-depth ctx) prefix)))
@@ -486,16 +488,44 @@ both are i64."
       dst
       (designator-type :i32)))
 
+(defun row-type (d addr src)
+  (case d
+    (:addr addr)
+    (:src-addr src)
+    (:copy-length (copy-length-type addr src))
+    (t (designator-type d))))
+
 (defun row-types (designators addr &optional (src addr))
   "Types of row DESIGNATORS: :addr is ADDR, :src-addr SRC, :copy-length the
 length type of a copy from SRC to ADDR."
-  (mapcar (lambda (d)
-            (case d
-              (:addr addr)
-              (:src-addr src)
-              (:copy-length (copy-length-type addr src))
-              (t (designator-type d))))
-          designators))
+  (mapcar (lambda (d) (row-type d addr src)) designators))
+
+(defun consume-typed (ctx insn first &optional second)
+  "Discard one or two known operands. Keep POP-OPERANDS as the full
+path for short stacks, polymorphic frames, inference and diagnostics."
+  (let ((n (if second 2 1))
+        (stack (vctx-stack ctx)))
+    (if (and (>= (frame-count ctx (top-frame ctx)) n)
+             (if second
+                 (and (fits-p ctx (second stack) first)
+                      (fits-p ctx (first stack) second))
+                 (fits-p ctx (first stack) first)))
+        (progn
+          (setf (vctx-stack ctx) (if second (cddr stack) (cdr stack)))
+          (decf (vctx-depth ctx) n))
+        (pop-operands ctx (if second (list first second) (list first)) insn))))
+
+(defun check-row (ctx insn signature addr src)
+  "Use the opcode signature directly for common arities. Allocate a
+diagnostic row only on the general path."
+  (let ((inputs (first signature)))
+    (when inputs
+      (if (cddr inputs)
+          (pop-operands ctx (row-types inputs addr src) insn)
+          (consume-typed ctx insn (row-type (first inputs) addr src)
+                         (when (cdr inputs) (row-type (second inputs) addr src))))))
+  (dolist (d (second signature))
+    (push-validated-type ctx (row-type d addr src))))
 
 (defun check-row-immediates (ctx insn info a b)
   "Look up the immediates of an instruction typed by its row, by immediate kind.
@@ -528,27 +558,26 @@ source memory."
         (t nil)))))
 
 (defun check-local (ctx insn op idx)
-  (let ((type (local-type ctx idx insn))
-        (n (idx-number idx)))
+  (let* ((type (local-type ctx idx insn))
+         (n (idx-number idx))
+         ;; Only non-defaultable, non-parameter locals need definite
+         ;; initialization tracking across branches.
+         (track (and (>= n (vctx-param-count ctx)) (not (defaultable-p type)))))
     (if (eq op :local.get)
-        (unless (or (< n (vctx-param-count ctx))
-                    (defaultable-p type)
-                    (member n (vctx-inits ctx)))
+        (when (and track (not (member n (vctx-inits ctx))))
           (invalid ctx "uninitialized local" insn))
         (progn
-          (pop-operands ctx (list type) insn)
-          (pushnew n (vctx-inits ctx))))
+          (consume-typed ctx insn type)
+          (when track (pushnew n (vctx-inits ctx)))))
     (unless (eq op :local.set)
-      (push-types ctx (list type)))))
+      (push-validated-type ctx type))))
 
 (defun check-instruction (ctx op a b insn)
   (let* ((info (op-info-of op))
          (sig (and info (op-info-sig info))))
     (cond (sig
            (multiple-value-bind (addr src) (check-row-immediates ctx insn info a b)
-             (let ((src (or src addr)))
-               (pop-operands ctx (row-types (first sig) addr src) insn)
-               (push-types ctx (row-types (second sig) addr src)))))
+             (check-row ctx insn sig addr (or src addr))))
           ((member op '(:local.get :local.set :local.tee))
            (check-local ctx insn op a))
           (t

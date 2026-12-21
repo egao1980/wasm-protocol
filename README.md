@@ -6,7 +6,7 @@ It also defines the generic functions a WebAssembly engine implements: instantia
 
 ## Read large binaries
 
-Version 0.19.0 can decode defined functions directly into compact sequences. The default reader still returns ordinary instruction lists.
+Version 0.20.0 decodes functions into immutable compact sequences when you pass `:compact t`. The Lisp backend can execute the same arrays directly. The default reader still returns ordinary instruction lists.
 
 ```lisp
 (let* ((module (stack-wasm:read-wasm #p"app.wasm" :compact t))
@@ -18,7 +18,9 @@ Version 0.19.0 can decode defined functions directly into compact sequences. The
         (format t "~D  ~A~%" i (stack-wasm:code-values body i))))))
 ```
 
-Validation uses the same rules and error paths for both formats. It reads compact code by position and materializes the offending instruction on error. The public `func-body` reader still returns a list on demand. Initializers and segment expressions retain their usual representation. Treat code and its operands as read-only. See [code access and invariants](COMPACT-CODE.md) for nested sequences and [the executable comparison](https://github.com/egao1980/cl-stack-demos/tree/main/harness/wasm#direct-binary-loading-and-validation) for CPython and Brotli.
+Validation uses the same rules and error paths for both formats. It reads compact code by position and materializes the offending instruction on error. The public `func-body` reader still returns a list on demand. Initializers and segment expressions retain their usual representation. Treat code and its operands as read-only. Compact instructions can share memory operands within a module. See [code access and invariants](COMPACT-CODE.md) for nested sequences and [the executable comparison](https://github.com/egao1980/cl-stack-demos/tree/main/harness/wasm#shared-compact-code) for CPython and Brotli.
+
+For engine authors, `pack-code` accepts an ordinary instruction list or a sequence implementing the code access protocol. An existing compact arm is returned unchanged. Read `compact-arm-tags` and `compact-arm-operands` only on nonempty arms. Use `compact-opcodes` from the loaded version to resolve the tag IDs. Save portable binaries with `write-wasm`, since the numeric IDs are local to that protocol version.
 
 ## Why it exists
 
