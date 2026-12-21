@@ -33,7 +33,6 @@ trailing comments. Treat all values as immutable."))
 (defstruct code-arm
   (ops (make-array 4 :adjustable t :fill-pointer 0))
   (payloads (make-array 4 :adjustable t :fill-pointer 0))
-  memory-zero
   annotations)
 
 (defclass code-control ()
@@ -58,25 +57,14 @@ trailing comments. Treat all values as immutable."))
 (defmethod code-length ((code code-arm))
   (length (code-arm-ops code)))
 
-(defun arm-args (code op payload)
-  ;; Compound arguments keep their original shape. Scalar arguments occupy
-  ;; one cell. The common memory-zero case packs the six alignment bits
-  ;; below the offset, sharing the memory reference across loads and stores.
-  (cond ((listp payload) payload)
-        ((and (integerp payload) (eq :memarg (op-info-imm (op-info-of op))))
-         (list (make-instance 'memarg :offset (ash payload -6)
-                                      :align (ash 1 (ldb (byte 6 0) payload))
-                                      :memory (code-arm-memory-zero code))))
-        (t (list payload))))
-
-(defmethod code-values ((code code-arm) position)
+(defun reader-position (code position)
   (let* ((op (aref (code-arm-ops code) position))
          (payload (aref (code-arm-payloads code) position))
          (control (and (typep payload 'code-control) payload))
          (table (code-arm-annotations code))
          (notes (and table (gethash position table))))
     (values op
-            (if control (instruction-args control) (arm-args code op payload))
+            (if control (instruction-args control) payload)
             (and control (instruction-block-type control))
             (and control (instruction-body control))
             (and control (instruction-else control))
@@ -84,6 +72,120 @@ trailing comments. Treat all values as immutable."))
             (and notes (aref notes 0))
             (and notes (aref notes 1))
             (and notes (aref notes 2)))))
+
+;;; Immutable executable storage. The opcode IDs belong to this version
+;;; only. Keep the reverse mapping in the existing instruction definitions.
+
+(defparameter *compact-opcodes*
+  (let ((ops (sort (loop for op being the hash-keys of *ops-by-keyword*
+                         collect op)
+                   #'string< :key #'symbol-name)))
+    (assert (<= (length ops) #xfff))
+    (loop for op in ops for id from 1
+          do (setf (op-info-compact-id (op-info-of op)) id))
+    (coerce (cons nil ops) 'simple-vector)))
+
+(defun compact-opcodes ()
+  "The shared read-only vector of opcode keywords. ID zero is reserved."
+  *compact-opcodes*)
+
+(defstruct (compact-arm (:constructor make-compact-arm (tags operands)))
+  "An immutable sequence of direct instructions in one nonempty arm."
+  (tags nil :type (simple-array (unsigned-byte 16) (*)) :read-only t)
+  (operands nil :type simple-vector :read-only t))
+
+(defstruct compact-extra
+  (op nil :read-only t)
+  (argument nil :read-only t)
+  (type nil :read-only t)
+  (nparams nil :read-only t)
+  (nresults 0 :read-only t)
+  (body nil :read-only t)
+  (else nil :read-only t)
+  (label nil :read-only t)
+  (comments nil :read-only t)
+  (trailing nil :read-only t)
+  (else-trailing nil :read-only t))
+
+(defun encode-operands (args)
+  "Return the two-bit kind and payload. The reader supplies unboxed
+scalars directly. List-valued arguments always retain their outer list."
+  (cond ((null args) (values 0 nil))
+        ((and (consp args) (cdr args)) (values 3 (coerce args 'simple-vector)))
+        (t (let ((arg (if (consp args) (car args) args)))
+             (if (and (typep arg 'idx) (null (idx-name arg)) (integerp (idx-value arg)))
+                 (values 2 (idx-value arg))
+                 (values 1 arg))))))
+
+(defun pack-code (code)
+  "Pack list or foreign code recursively into immutable arrays. Return NIL
+for empty code and reuse existing compact arms, including nested arms."
+  (when (compact-arm-p code) (return-from pack-code code))
+  (let ((n (code-length code)))
+    (when (plusp n)
+      (let ((tags (make-array n :element-type '(unsigned-byte 16)))
+            (operands (make-array n))
+            (i 0))
+        (flet ((emit (op args use body else label comments trailing else-trailing)
+                 (let* ((info (op-info-of op))
+                        (id (if info (op-info-compact-id info) 0)))
+                   (multiple-value-bind (kind arg) (encode-operands args)
+                     (let ((extra
+                             (when (or (zerop id) (member op '(:block :loop :if :try_table))
+                                       use body else label comments trailing else-trailing)
+                               (make-compact-extra
+                                :op op :argument arg :type use
+                                :nparams (unless (and use (type-use-index use))
+                                           (if use (length (type-use-params use)) 0))
+                                :nresults (if use (length (type-use-results use)) 0)
+                                :body (pack-code body) :else (pack-code else)
+                                :label label :comments comments :trailing trailing
+                                :else-trailing else-trailing))))
+                       (setf (aref tags i) (logior id (ash kind 12) (if extra #x4000 0))
+                             (svref operands i) (or extra arg)))))
+                 (incf i)))
+          (typecase code
+            (list (dolist (insn code)
+                    (multiple-value-call #'emit (instruction-values insn))))
+            (code-arm (dotimes (p n)
+                        (multiple-value-call #'emit (reader-position code p))
+                        (setf (aref (code-arm-payloads code) p) nil)))
+            (t (dotimes (p n)
+                 (multiple-value-call #'emit (code-values code p))))))
+        (make-compact-arm tags operands)))))
+
+(defmethod code-length ((code compact-arm))
+  (length (compact-arm-tags code)))
+
+(declaim (inline compact-position))
+(defun compact-position (code position)
+  "Read OP, argument kind, raw argument and optional metadata without consing."
+  (let* ((tag (aref (compact-arm-tags code) position))
+         (operand (svref (compact-arm-operands code) position))
+         (extra (and (logbitp 14 tag) operand)))
+    (values (if extra (compact-extra-op extra)
+                (svref *compact-opcodes* (logand tag #xfff)))
+            (ldb (byte 2 12) tag)
+            (if extra (compact-extra-argument extra) operand)
+            extra)))
+
+(defun decode-operands (kind arg)
+  (ecase kind
+    (0 nil)
+    (1 (list arg))
+    (2 (list (make-idx arg)))
+    (3 (coerce arg 'list))))
+
+(defmethod code-values ((code compact-arm) position)
+  (multiple-value-bind (op kind arg extra) (compact-position code position)
+    (values op (decode-operands kind arg)
+            (and extra (compact-extra-type extra))
+            (and extra (compact-extra-body extra))
+            (and extra (compact-extra-else extra))
+            (and extra (compact-extra-label extra))
+            (and extra (compact-extra-comments extra))
+            (and extra (compact-extra-trailing extra))
+            (and extra (compact-extra-else-trailing extra)))))
 
 ;;; Explicit tree access and diagnostic snapshots. Never memoize expansions.
 
@@ -137,10 +239,64 @@ trailing comments. Treat all values as immutable."))
         (mapc function code)
         (visit-compact-arm (make-instance 'code-cursor) function code))))
 
+;;; Validation reads the two common immediates directly. For the rules
+;;; that need a list or a block, this position implements just the readers
+;;; they use. There is only one such location per active arm.
+
+(defstruct (compact-location (:constructor make-compact-location (code)))
+  code (position 0))
+
+(defun location-values (location)
+  (compact-position (compact-location-code location)
+                    (compact-location-position location)))
+
+(defmethod instruction-op ((insn compact-location))
+  (values (location-values insn)))
+
+(defmethod instruction-args ((insn compact-location))
+  (multiple-value-bind (op kind arg) (location-values insn)
+    (declare (ignore op))
+    (decode-operands kind arg)))
+
+(defmethod instruction-block-type ((insn compact-location))
+  (compact-extra-type (nth-value 3 (location-values insn))))
+
+(defmethod instruction-body ((insn compact-location))
+  (compact-extra-body (nth-value 3 (location-values insn))))
+
+(defmethod instruction-else ((insn compact-location))
+  (compact-extra-else (nth-value 3 (location-values insn))))
+
+(defun walk-immediates (function code &key recursive)
+  "Call FUNCTION on op, first two immediates (unnamed singleton indices
+as integers for compact code) and a temporary instruction location.
+When RECURSIVE, descend in preorder, then arm before else arm."
+  (labels ((walk (arm)
+             (when arm
+               (if (compact-arm-p arm)
+                   (let ((location (make-compact-location arm)))
+                     (dotimes (i (length (compact-arm-tags arm)))
+                       (setf (compact-location-position location) i)
+                       (multiple-value-bind (op kind arg extra) (compact-position arm i)
+                         (if (= kind 3)
+                             (funcall function op (svref arg 0) (svref arg 1) location)
+                             (funcall function op arg nil location))
+                         (when (and recursive extra)
+                           (walk (compact-extra-body extra))
+                           (walk (compact-extra-else extra))))))
+                   (walk-code #'visit arm))))
+           (visit (insn)
+             (let ((args (instruction-args insn)))
+               (funcall function (instruction-op insn) (first args) (second args) insn))
+             (when recursive
+               (walk (instruction-body insn))
+               (walk (instruction-else insn)))))
+    (walk code)))
+
 (defmethod func-code ((func func))
   (let ((body (slot-value func 'body)))
-    (if (code-arm-p body) body (func-body func))))
+    (if (compact-arm-p body) body (func-body func))))
 
 (defmethod func-body :around ((func func))
   (let ((body (call-next-method)))
-    (if (code-arm-p body) (expand-code body) body)))
+    (if (compact-arm-p body) (expand-code body) body)))

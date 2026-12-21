@@ -32,6 +32,18 @@
    #:func-code
    #:code-length
    #:code-values
+   #:pack-code
+   #:compact-opcodes
+   #:compact-arm
+   #:compact-arm-tags
+   #:compact-arm-operands
+   #:compact-extra-op
+   #:compact-extra-argument
+   #:compact-extra-type
+   #:compact-extra-body
+   #:compact-extra-else
+   #:compact-extra-nparams
+   #:compact-extra-nresults
    #:table #:table-name #:table-limits #:table-ref-type
    #:memory #:memory-name #:memory-limits
    #:global #:global-name #:global-val-type #:global-mutable #:global-init

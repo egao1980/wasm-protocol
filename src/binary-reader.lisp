@@ -166,13 +166,8 @@ index, then a u64 offset."
       (binary-error cur start "malformed memop flags"))
     (let* ((memory (if (logbitp 6 flags) (in-u32 cur) 0))
            (offset (in-u64 cur)))
-      (if (and arm (zerop memory))
-          (progn
-            (unless (code-arm-memory-zero arm)
-              (setf (code-arm-memory-zero arm) (code-idx arm 0 :memory)))
-            (logior align (ash offset 6)))
-          (make-instance 'memarg :offset offset :align (ash 1 align)
-                                 :memory (code-idx arm memory :memory))))))
+      (make-instance 'memarg :offset offset :align (ash 1 align)
+                             :memory (code-idx arm memory :memory)))))
 
 (defun label-idx (cur stack &optional arm)
   (let ((depth (in-u32 cur)))
@@ -875,6 +870,14 @@ FUNC-CODE to traverse them or FUNC-BODY to request an instruction tree."
             (skip-section ()
               :report "Keep the comments section as a plain custom section."
               nil)))
+        ;; Index names and sparse annotations are now final. Release
+        ;; fixup roots before replacing the growing buffers one by one.
+        (when compact
+          (setf (rs-fixups *rs*) nil)
+          (clrhash (rs-labelled *rs*))
+          (clrhash (rs-index-pools *rs*))
+          (dolist (func (rs-funcs *rs*))
+            (setf (slot-value func 'body) (pack-code (slot-value func 'body)))))
         module))))
 
 (defun module-binary-form (module &key (names t) (comments t))
