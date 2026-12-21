@@ -9,7 +9,7 @@ POPS / PUSHES the stack shape used by the folded printer (NIL: unknown or
 not foldable), ALIGN the natural alignment of loads and stores in bytes, SIG
 the validator's signature row (PARAMS RESULTS) for an instruction whose typing
 is fixed, NIL when the validator types it in code."
-  name keyword imm pops pushes align sig)
+  name keyword imm pops pushes align sig (compact-id 0))
 
 (defvar *ops-by-name* (make-hash-table :test 'equal))
 (defvar *ops-by-keyword* (make-hash-table :test 'eq))

@@ -314,9 +314,14 @@ field and position CTX is at."
          :message message
          :field (vctx-field ctx)
          :index (field-index ctx (vctx-field ctx))
-         :instruction (if (typep insn 'code-cursor)
-                          (multiple-value-call #'expand-instruction (instruction-values insn))
-                          insn)
+         :instruction (typecase insn
+                        (compact-location
+                         (multiple-value-call #'expand-instruction
+                                              (code-values (compact-location-code insn)
+                                                           (compact-location-position insn))))
+                        (code-cursor
+                         (multiple-value-call #'expand-instruction (instruction-values insn)))
+                        (t insn))
          :path (current-path ctx)
          :expected expected
          :actual (remove '%bottom actual)))
@@ -379,10 +384,12 @@ it has an index, else its inline params and results."
   "The operands of FRAME, bottom first (the bottom type included)."
   (reverse (subseq (vctx-stack ctx) 0 (frame-count ctx frame))))
 
+(defun push-validated-type (ctx type)
+  (push type (vctx-stack ctx))
+  (incf (vctx-depth ctx)))
+
 (defun push-types (ctx types)
-  (dolist (type types)
-    (push type (vctx-stack ctx))
-    (incf (vctx-depth ctx))))
+  (dolist (type types) (push-validated-type ctx type)))
 
 (defun push-frame (ctx kind start end prefix)
   (let ((frame (make-frame kind start end (vctx-depth ctx) prefix)))
@@ -481,69 +488,111 @@ both are i64."
       dst
       (designator-type :i32)))
 
+(defun row-type (d addr src)
+  (case d
+    (:addr addr)
+    (:src-addr src)
+    (:copy-length (copy-length-type addr src))
+    (t (designator-type d))))
+
 (defun row-types (designators addr &optional (src addr))
   "Types of row DESIGNATORS: :addr is ADDR, :src-addr SRC, :copy-length the
 length type of a copy from SRC to ADDR."
-  (mapcar (lambda (d)
-            (case d
-              (:addr addr)
-              (:src-addr src)
-              (:copy-length (copy-length-type addr src))
-              (t (designator-type d))))
-          designators))
+  (mapcar (lambda (d) (row-type d addr src)) designators))
 
-(defun check-row-immediates (ctx insn info)
+(defun consume-typed (ctx insn first &optional second)
+  "Discard one or two known operands. Keep POP-OPERANDS as the full
+path for short stacks, polymorphic frames, inference and diagnostics."
+  (let ((n (if second 2 1))
+        (stack (vctx-stack ctx)))
+    (if (and (>= (frame-count ctx (top-frame ctx)) n)
+             (if second
+                 (and (fits-p ctx (second stack) first)
+                      (fits-p ctx (first stack) second))
+                 (fits-p ctx (first stack) first)))
+        (progn
+          (setf (vctx-stack ctx) (if second (cddr stack) (cdr stack)))
+          (decf (vctx-depth ctx) n))
+        (pop-operands ctx (if second (list first second) (list first)) insn))))
+
+(defun check-row (ctx insn signature addr src)
+  "Use the opcode signature directly for common arities. Allocate a
+diagnostic row only on the general path."
+  (let ((inputs (first signature)))
+    (when inputs
+      (if (cddr inputs)
+          (pop-operands ctx (row-types inputs addr src) insn)
+          (consume-typed ctx insn (row-type (first inputs) addr src)
+                         (when (cdr inputs) (row-type (second inputs) addr src))))))
+  (dolist (d (second signature))
+    (push-validated-type ctx (row-type d addr src))))
+
+(defun check-row-immediates (ctx insn info a b)
   "Look up the immediates of an instruction typed by its row, by immediate kind.
 Values: the address type of its (destination) memory, or NIL, and that of its
 source memory."
-  (let ((args (instruction-args insn)))
-    (flet ((memory-addr (idx)
-             (address-type (memory-limits (ctx-ref ctx :memory idx insn))))
-           (check-lane (lane limit)
-             (unless (< lane limit)
-               (invalid ctx "invalid lane index" insn))))
-      (flet ((check-memarg (memarg)
-               (let ((addr (memory-addr (memarg-memory memarg))))
-                 (when (> (memarg-align memarg) (op-info-align info))
-                   (invalid ctx "alignment must not be larger than natural" insn))
-                 (when (and (eq addr (designator-type :i32))
-                            (> (memarg-offset memarg) #xFFFFFFFF))
-                   (invalid ctx "offset out of range" insn))
-                 addr)))
-        (case (op-info-imm info)
-          (:memarg (check-memarg (first args)))
-          (:memarg-lane (prog1 (check-memarg (first args))
-                          (check-lane (second args) (op-lane-count info))))
-          (:lane (check-lane (first args) (op-lane-count info)) nil)
-          (:shuffle (dolist (lane (first args)) (check-lane lane 32)) nil)
-          (:memory (memory-addr (first args)))
-          (:memory-copy (let ((dst (memory-addr (first args))))
-                          (values dst (memory-addr (second args)))))
-          (:memory-init (prog1 (memory-addr (first args)) (ctx-ref ctx :data (second args) insn)))
-          (:data (ctx-ref ctx :data (first args) insn) nil)
-          (t nil))))))
+  (flet ((memory-addr (idx)
+           (address-type (memory-limits (ctx-ref ctx :memory idx insn))))
+         (check-lane (lane limit)
+           (unless (< lane limit)
+             (invalid ctx "invalid lane index" insn))))
+    (flet ((check-memarg (memarg)
+             (let ((addr (memory-addr (memarg-memory memarg))))
+               (when (> (memarg-align memarg) (op-info-align info))
+                 (invalid ctx "alignment must not be larger than natural" insn))
+               (when (and (eq addr (designator-type :i32))
+                          (> (memarg-offset memarg) #xFFFFFFFF))
+                 (invalid ctx "offset out of range" insn))
+               addr)))
+      (case (op-info-imm info)
+        (:memarg (check-memarg a))
+        (:memarg-lane (prog1 (check-memarg a)
+                        (check-lane b (op-lane-count info))))
+        (:lane (check-lane a (op-lane-count info)) nil)
+        (:shuffle (dolist (lane a) (check-lane lane 32)) nil)
+        (:memory (memory-addr a))
+        (:memory-copy (let ((dst (memory-addr a)))
+                        (values dst (memory-addr b))))
+        (:memory-init (prog1 (memory-addr a) (ctx-ref ctx :data b insn)))
+        (:data (ctx-ref ctx :data a insn) nil)
+        (t nil)))))
 
-(defun check-instruction (ctx insn)
-  (let* ((op (instruction-op insn))
-         (info (op-info-of op))
+(defun check-local (ctx insn op idx)
+  (let* ((type (local-type ctx idx insn))
+         (n (idx-number idx))
+         ;; Only non-defaultable, non-parameter locals need definite
+         ;; initialization tracking across branches.
+         (track (and (>= n (vctx-param-count ctx)) (not (defaultable-p type)))))
+    (if (eq op :local.get)
+        (when (and track (not (member n (vctx-inits ctx))))
+          (invalid ctx "uninitialized local" insn))
+        (progn
+          (consume-typed ctx insn type)
+          (when track (pushnew n (vctx-inits ctx)))))
+    (unless (eq op :local.set)
+      (push-validated-type ctx type))))
+
+(defun check-instruction (ctx op a b insn)
+  (let* ((info (op-info-of op))
          (sig (and info (op-info-sig info))))
-    (if sig
-        (multiple-value-bind (addr src) (check-row-immediates ctx insn info)
-          (let ((src (or src addr)))
-            (pop-operands ctx (row-types (first sig) addr src) insn)
-            (push-types ctx (row-types (second sig) addr src))))
-        (let ((checker (gethash op *instruction-checkers*)))
-          (if checker
-              (funcall checker ctx insn)
-              (invalid ctx (format nil "unknown operator ~A" (op-name op)) insn))))))
+    (cond (sig
+           (multiple-value-bind (addr src) (check-row-immediates ctx insn info a b)
+             (check-row ctx insn sig addr (or src addr))))
+          ((member op '(:local.get :local.set :local.tee))
+           (check-local ctx insn op a))
+          (t
+           (let ((checker (gethash op *instruction-checkers*)))
+             (if checker
+                 (funcall checker ctx insn)
+                 (invalid ctx (format nil "unknown operator ~A" (op-name op)) insn)))))))
 
 (defun check-sequence (ctx instrs)
   (let ((frame (top-frame ctx)))
     (setf (frame-pos frame) 0)
-    (walk-code (lambda (insn)
-                 (check-instruction ctx insn)
-                 (incf (frame-pos frame)))
-               instrs)))
+    (walk-immediates (lambda (op a b insn)
+                       (check-instruction ctx op a b insn)
+                       (incf (frame-pos frame)))
+                     instrs)))
 
 (defun check-block (ctx kind sig body prefix)
   (push-frame ctx kind (car sig) (cdr sig) prefix)
@@ -1045,31 +1094,6 @@ TYPE takes."
                                                            :actual (reverse top)))
                        (pop-operands ctx (if type (list type type i32) (list :num :num i32)) insn)
                        (push-types ctx (list (or type '%bottom))))))))
-
-(set-checker :local.get
-             (lambda (ctx insn)
-               (let* ((idx (first (instruction-args insn)))
-                      (type (local-type ctx idx insn))
-                      (n (idx-number idx)))
-                 (unless (or (< n (vctx-param-count ctx))
-                             (defaultable-p type)
-                             (member n (vctx-inits ctx)))
-                   (invalid ctx "uninitialized local" insn))
-                 (push-types ctx (list type)))))
-
-(set-checker :local.set
-             (lambda (ctx insn)
-               (let ((idx (first (instruction-args insn))))
-                 (pop-operands ctx (list (local-type ctx idx insn)) insn)
-                 (pushnew (idx-number idx) (vctx-inits ctx)))))
-
-(set-checker :local.tee
-             (lambda (ctx insn)
-               (let* ((idx (first (instruction-args insn)))
-                      (type (local-type ctx idx insn)))
-                 (pop-operands ctx (list type) insn)
-                 (pushnew (idx-number idx) (vctx-inits ctx))
-                 (push-types ctx (list type)))))
 
 (set-checker :global.get
              (lambda (ctx insn)
