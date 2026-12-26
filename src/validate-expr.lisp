@@ -423,7 +423,9 @@ sequence, a missing operand of a known type becomes a param."
          (avail (min n (frame-count ctx frame)))
          (missing (- n avail))
          (taken (nreverse (subseq (vctx-stack ctx) 0 avail))))
-    (unless (every (lambda (a e) (fits-p ctx a e)) taken (nthcdr missing expected))
+    (unless (loop for a in taken
+                  for e in (nthcdr missing expected)
+                  always (fits-p ctx a e))
       (invalid ctx "type mismatch" insn :expected expected :actual taken))
     (when (plusp missing)
       (cond ((frame-unreachable frame))
