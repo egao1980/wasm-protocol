@@ -241,3 +241,33 @@
 (deftest imports-come-first-in-index-space
   (let ((body (func-body (first-func "(module (import `m` `f` (func $imp)) (func $own call $own call $imp))"))))
     (ok (equal '(1 0) (mapcar (lambda (i) (idx-value (first (instruction-args i)))) body)))))
+
+(deftest-parametrize index-space
+    ((kind names) :ids ("type" "func" "table" "memory" "global" "tag" "elem" "data")
+     (:type '("ft" "s1" "s2"))
+     (:func '("if1" "if2" "f1" "f2"))
+     (:table '("it" "t"))
+     (:memory '("im" "me"))
+     (:global '("ig" "g1" "g2"))
+     (:tag '("ix" "x"))
+     (:elem '("e"))
+     (:data '("d")))
+  (let* ((source (m "(module $m (type $ft (func)) (rec (type $s1 (struct)) (type $s2 (struct (field i32)))) (import \"m\" \"a\" (func $if1)) (import \"m\" \"b\" (table $it 1 funcref)) (import \"m\" \"c\" (memory $im 1)) (import \"m\" \"d\" (global $ig i32)) (import \"m\" \"e\" (tag $ix)) (import \"m\" \"f\" (func $if2)) (func $f1) (table $t 1 funcref) (memory $me 1) (global $g1 i32 (i32.const 0)) (tag $x) (func $f2) (global $g2 i32 (i32.const 0)) (elem $e func $f1) (data $d \"x\"))"))
+         ;; the same declarations with the defined fields first
+         (shuffled (make-instance 'wasm-module
+                                  :fields (append (remove-if (lambda (f) (typep f 'wasm-import)) (module-fields source))
+                                                  (module-imports source))))
+         (name (ecase kind
+                 (:type #'type-def-name) (:func #'func-name) (:table #'table-name) (:memory #'memory-name)
+                 (:global #'global-name) (:tag #'tag-name) (:elem #'elem-name) (:data #'data-name)))
+         (written (read-wasm (write-wasm source))))
+    (flet ((names (module) (map 'list name (module-index-space module kind))))
+      (ok (equal names (names source)) "imports first, then the defined fields")
+      (ok (equal names (names shuffled)) "wherever the imports are")
+      (ok (equal names (names written)) "the order of the indices WRITE-WASM writes"))
+    (multiple-value-bind (space imports) (module-index-space source kind)
+      (ok (= imports (count #\i names :key (lambda (n) (char n 0)))) "second value: the number of imports")
+      (ok (not (eq space (module-index-space source kind))) "a fresh vector"))))
+
+(deftest index-space-unknown-kind
+  (ok (signals (module-index-space (m "(module)") :export) 'type-error)))

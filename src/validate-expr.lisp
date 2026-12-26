@@ -182,11 +182,6 @@ every reference type (an operand of unreachable code). Never modified.")
 
 ;;; Context: built per call from a field list, nothing kept on nodes
 
-(defparameter *space-classes*
-  '((:type . type-def) (:func . func) (:table . table) (:memory . memory)
-    (:global . global) (:tag . tag) (:elem . element-segment) (:data . data-segment))
-  "Index space keyword -> the class of its defining fields.")
-
 (defparameter *space-words*
   '((:type . "type") (:func . "function") (:table . "table") (:memory . "memory")
     (:global . "global") (:tag . "tag") (:elem . "elem segment") (:data . "data segment")
@@ -223,13 +218,9 @@ non-defaultable locals set so far, PARAM-COUNT: the locals that are params
 and index space keyword -> number of imports."
   (let ((spaces (make-hash-table :test 'eq))
         (imported (make-hash-table :test 'eq)))
-    (loop for (kind . class) in *space-classes*
-          do (let ((imports (loop for f in fields
-                                  when (and (typep f 'wasm-import) (eq (import-kind f) kind))
-                                    collect (import-desc f)))
-                   (defs (remove-if-not (lambda (f) (typep f class)) fields)))
-               (setf (gethash kind imported) (length imports)
-                     (gethash kind spaces) (coerce (append imports defs) 'simple-vector))))
+    (loop for (kind) in *space-classes*
+          do (setf (values (gethash kind spaces) (gethash kind imported))
+                   (index-space fields kind)))
     (values spaces imported)))
 
 (defun walk-ref-funcs (function instrs)

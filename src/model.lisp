@@ -272,6 +272,36 @@ STORAGE a val-type or :i8 / :i16 (packed), MUTABLE T or NIL.")
   "The module's first START field, or NIL."
   (find-if (lambda (field) (typep field 'start)) (module-fields module)))
 
+(defparameter *space-classes*
+  '((:type . type-def) (:func . func) (:table . table) (:memory . memory)
+    (:global . global) (:tag . tag) (:elem . element-segment) (:data . data-segment))
+  "Index space keyword -> the class of its defining fields.")
+
+(defun index-space (fields kind)
+  "Values: a fresh simple-vector of the declarations of KIND (a key of
+*SPACE-CLASSES*) in FIELDS in index order, imports' descriptions before defined
+fields, and the number of imports. The one definition of that order (#73)."
+  (let* ((class (or (cdr (assoc kind *space-classes*))
+                    (error 'type-error :datum kind
+                                       :expected-type `(member ,@(mapcar #'car *space-classes*)))))
+         (imports (loop for f in fields
+                        when (and (typep f 'wasm-import) (eq (import-kind f) kind))
+                          collect (import-desc f)))
+         (defined (if (eq kind :type)
+                      (type-defs-of fields)
+                      (remove-if-not (lambda (f) (typep f class)) fields))))
+    (values (coerce (append imports defined) 'simple-vector)
+            (length imports))))
+
+(defun module-index-space (module kind)
+  "A fresh simple-vector of the declarations of KIND in MODULE in index order: the
+descriptions of imports first, then the defined fields. KIND: :func, :table,
+:memory, :global, :tag, :elem, :data or :type (the type definitions, rec groups
+flattened; MODULE-TYPE-SPACE adds the implicit types). So (position node
+(module-index-space module kind)) is the index of NODE. Second value: the number
+of imports."
+  (index-space (module-fields module) kind))
+
 (defun merge-fields (old-fields fields replaces)
   "A fresh list: OLD-FIELDS with each OLD of REPLACES ((NEW . OLD) ...) replaced
 by its NEW, then the other FIELDS appended."
