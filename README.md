@@ -232,6 +232,18 @@ For WAT exactly as written (comments, case-sensitive ids, WAT number syntax) the
 ;;  (I32.ADD (LOCAL.GET (:ID "X")) (I32.CONST |0X2A|)))
 ```
 
+`define-wat-macro` adds a macro over these forms: a group headed by its name is replaced by what the body returns, one item or a list of items spliced in. The name must not be a WAT word, and WAT text never calls a macro:
+
+```lisp
+(stack-wasm:define-wat-macro repeated ((var from below) &body items)
+  (loop for i from from below below append (subst i var items)))
+
+(stack-wasm:wat (module (repeated (n 0 3) (global i32 (i32.const n)))))
+;; three globals: 0, 1, 2
+```
+
+`wat-macroexpand` shows what a call stands for.
+
 ## Same type, two modules
 
 When two modules define the same type, linking and casts treat them as one. `module-type-identities` gives each type of a module an interned identity, so equal types are `EQ` across modules, engines and threads:
@@ -270,10 +282,12 @@ Short lists by task. The full contract, with every accessor and the exact rules,
 | Function | What it does |
 |----------|--------------|
 | `read-wat` | A whole module, or bare fields, from WAT text. |
-| `write-wat` | Print a module, node or type as WAT, `:style :folded` (default) or `:flat`. `:module` lets instructions outside it fold (`struct.new`, `call`). |
+| `write-wat` | Print a module, node or type as WAT, `:style :folded` (default), `:flat`, or `:source`: folded the way it was typed. `:module` lets instructions outside it fold (`struct.new`, `call`). |
 | `read-wat-input` | REPL input (fields or instructions) against an existing module. |
 | `split-wat-input` | The top-level items of REPL input as `(kind start end)`. |
 | `read-wat-forms`, `wat` | WAT written as Lisp forms: a function and a macro. |
+| `define-wat-macro`, `wat-macroexpand` | Lisp macros over WAT forms. |
+| `node-position` | Line and column a field or instruction was read from. A validation error's report names them too. |
 | `wat-forms` | A module, node or instructions as Lisp forms that read back equal. |
 | `wat-readtable` | A new readtable with `#w`: exact literal WAT in Lisp source. |
 | `read-wast` | A `.wast` spec test script. |
@@ -302,6 +316,8 @@ An engine is any class that implements these. [wasm-backend-lisp](https://github
 | `engine-capabilities` | What the engine can do: `:fuel`, `:live-frames`, `:step`, `:interrupt`, `:redefine`, `:snapshot`. |
 | `snapshot-instance` | An idle instance as a plain module holding its current state, ready for `write-wasm`. |
 | `value-constant` | A value as the constant instructions that build it (`i32.const`, `ref.func`, `struct.new` over a tree), or NIL when it has none. |
+
+`read-wasm`, `validate-module`, `instantiate` and `snapshot-instance` each open a [telemetry-protocol](https://github.com/egao1980/telemetry-protocol) span: `wasm.read`, `wasm.validate`, `wasm.instantiate`, `wasm.snapshot`. Without a telemetry backend they do nothing.
 
 Fuel is a budget of instructions: a call that runs out stops with `wasm-fuel-exhausted`.
 
