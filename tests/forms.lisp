@@ -1,5 +1,40 @@
 (in-package #:wasm-protocol/tests)
 
+(define-wat-macro repeated ((var from below) &body items)
+  "ITEMS once per value of VAR."
+  (loop for i from from below below append (subst i var items)))
+
+(define-wat-macro plus (a b) `(i32.add ,a ,b))
+
+(define-wat-macro without-end (x) `(without-end ,x))
+
+(define-wat-macro nested-without-end (x) `(drop (nested-without-end ,x)))
+
+(define-wat-macro nothing () '())
+
+(deftest wat-macros-expand
+  (ok (wasm-equal (m "(module (func (result i32) (i32.add (i32.add (i32.const 1) (i32.const 2)) (i32.const 3))))")
+                  (wat (module (func (result i32) (plus (plus (i32.const 1) (i32.const 2)) (i32.const 3))))))
+      "nested, inside a module")
+  (ok (wasm-equal (m "(module (global i32 (i32.const 0)) (global i32 (i32.const 1)))")
+                  (read-wat '((repeated (n 0 2) (global i32 (i32.const n)))))) "a list of items is spliced, also at the top")
+  (ok (wasm-equal (m "(module (func (i32.const 7) (drop)))")
+                  (wat (module (func (nothing) (i32.const 7) (drop) (nothing))))) "NIL adds nothing")
+  (ok (wasm-equal (wat (i32.const 1) (i32.const 2) (i32.add)) (wat (plus (i32.const 1) (i32.const 2))))
+      "WAT takes a call as written")
+  (ok (equal '((i32.add 1 2)) (wat-macroexpand '(repeated (n 1 2) (plus n 2)))
+             ) "expansions expand until no item is a call")
+  (ok (equal '((nop)) (wat-macroexpand '(nop)))))
+
+(deftest wat-macro-errors
+  (ok (syntax-error-of (read-wat-forms '((without-end 1)))) "expands to itself")
+  (ok (syntax-error-of (read-wat-forms '((nested-without-end 1)))) "expands around itself")
+  (ok (syntax-error-of (read-wat-input "(plus (i32.const 1) (i32.const 2))")) "text calls no macro")
+  (dolist (name '(i32.add func param module then :key nil @note))
+    (ok (handler-case (progn (eval `(define-wat-macro ,name ())) nil)
+          (type-error () t))
+        (format nil "~S cannot be redefined" name))))
+
 ;;; Slice 9 (wasm-protocol#56): WAT as Lisp forms. Forms in: READ-WAT-FORMS,
 ;;; the WAT macro, and the entry points that take WAT text.
 
