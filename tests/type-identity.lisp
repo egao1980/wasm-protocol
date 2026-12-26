@@ -431,6 +431,53 @@ type over the last one and a function import of that type."
     (ok (every (lambda (ids) (every #'eq expected ids)) results)
         "every thread interns the same identities")))
 
+;;; Weak interning (#46)
+
+(defun tid-numbered-type (n)
+  "A func type of its own for each N below 2^20: one parameter per bit."
+  (make-instance 'func-type
+                 :params (loop for bit below 20
+                               collect (cons nil (vt (if (logbitp bit n) :i64 :i32))))))
+
+(defun tid-intern-many (count)
+  "Intern COUNT types nothing references afterwards (in its own frame)."
+  (loop for n below count do (func-type-identity (tid-numbered-type n)))
+  (values))
+
+(defun tid-interned-count ()
+  (hash-table-count wasm-protocol::*identity-groups*))
+
+(defun tid-cons-until (test)
+  "Make garbage until TEST holds: true, or NIL after 30 s."
+  (loop with deadline = (+ (get-universal-time) 30)
+        with junk = nil
+        thereis (funcall test)
+        while (< (get-universal-time) deadline)
+        do (dotimes (i 200)
+             (setf junk (make-array 10000 :initial-element i)))
+           ;; read JUNK, so that no compiler drops the allocation
+           (assert (vectorp junk))))
+
+(deftest identity-table-drops-unused-types
+  (let* ((text "(module (type $a (struct (field f32 f32 f64))) (type $b (struct (field (ref null $a)))) (rec (type $c (struct (field (ref null $d) f32))) (type $d (array (ref null $b)))))")
+         (context "(module (type $a (struct (field f32 f64 f32))) (type (func (param (ref $a)))))")
+         (field-user (svref (tid-ids text) 1))
+         (group-member (svref (tid-ids text) 3))
+         (host (flet ((identity-in (module)
+                        (func-type-identity (type-def-type (second (module-types module))) module)))
+                 (identity-in (m context))))
+         (before (tid-interned-count)))
+    (tid-intern-many 5000)
+    ;; a conservative collector may keep a few
+    (ok (tid-cons-until (lambda () (< (tid-interned-count) (+ before 500))))
+        "types nothing references leave the table")
+    (ok (eq field-user (svref (tid-ids text) 1))
+        "a kept type keeps the types its fields name, so it stays the same type")
+    (ok (eq group-member (svref (tid-ids text) 3))
+        "a kept member keeps its whole rec group")
+    (ok (eq host (svref (tid-ids context) 1))
+        "a kept host function type keeps the types it names")))
+
 ;;; Errors
 
 (deftest identity-errors
