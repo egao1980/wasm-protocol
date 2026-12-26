@@ -80,7 +80,7 @@ READ-WAT-INPUT gives for TEXT: kind and object."
   (ok (eql 7 (read-w "#+(or) #w(func `a ) b` (; ) ;)) 7")) "*read-suppress*: skipped"))
 
 (deftest wat-reader-in-a-file
-  (let* ((source (fixture-path "forms/reader-file.wat-lisp"))
+  (let* ((source (fixture-path "forms/reader-file.lisp"))
          (fasl (merge-pathnames (make-pathname :name (symbol-name (gensym "WAT-READER-FILE-"))
                                                :type "fasl")
                                 (uiop:temporary-directory)))
