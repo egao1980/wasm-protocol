@@ -39,7 +39,11 @@
     (when path (format stream " (~{~(~A~)~^ ~})" path))
     (format stream ": ~A" (wasm-validation-error-message condition))
     (when (or expected actual)
-      (format stream ": expected ~A, got ~A" (types-text expected) (types-text actual)))))
+      (format stream ": expected ~A, got ~A" (types-text expected) (types-text actual)))
+    (let ((node (or insn (wasm-validation-error-field condition))))
+      (when (typep node 'wasm-node)
+        (multiple-value-bind (line column) (node-position node)
+          (when line (format stream " (line ~D, column ~D)" line column)))))))
 
 ;;; Field checks. Each takes the context, the field and the mode (:module or
 ;;; :fields); the field-set rules differ by mode.

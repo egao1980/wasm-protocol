@@ -24,6 +24,33 @@
     (ok (contains "loop nop end" text))
     (ok (contains "if nop else nop end" text))))
 
+(deftest-parametrize source-style-keeps-the-folding
+    ((body)
+     ("i32.const 1 i32.const 2 i32.add drop")
+     ("(drop (i32.add (i32.const 1) (i32.const 2)))")
+     ("(i32.const 1) (i32.const 2) i32.add drop")
+     ("(i32.const 1) (drop (i32.add (i32.const 2)))")
+     ("i32.const 1 (i32.add (i32.const 2)) (drop)")
+     ("(block $b nop (nop)) block $c (nop) nop end")
+     ("(if (i32.const 1) (then nop) (else (nop)))")
+     ("i32.const 1 (if (then (nop)))")
+     ("(i32.const 1) if (nop) else nop end")
+     ("(drop (block (result i32) i32.const 1))"))
+  (let ((text (printed (format nil "(module (func ~A))" body) :style :source)))
+    (ok (string= (format nil "(module (func ~A))" body) text) text)))
+
+(deftest source-style-after-changes
+  (flet ((body (text) (func-body (first (module-funcs (m (format nil "(module (func ~A))" text)))))))
+    (let ((instrs (body "(drop (i32.add (i32.const 1) (i32.const 2)))")))
+      (ok (string= "(i32.const 1) (i32.add) (drop)"
+                   (squash (write-wat (list (first instrs) (third instrs) (fourth instrs))
+                                      :style :source)))
+          "operands that no longer line up are not folded, and the order stays"))
+    (let ((new (list (make-instance 'instruction :op :i32.const :args '(1))
+                     (make-instance 'instruction :op :drop :args '()))))
+      (ok (string= "(drop (i32.const 1))" (squash (write-wat new :style :source)))
+          "instructions with no source fold as :folded"))))
+
 (deftest names-print-back
   (let ((text (printed "(module $m (type $t (func (param i32))) (global $g i32 (i32.const 0)) (func $f (type $t) (param $x i32) (local $y i32) local.get $x local.set $y call $f global.get $g drop))")))
     (ok (contains "(module $m" text) text)

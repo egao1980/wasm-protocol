@@ -1,5 +1,20 @@
 (in-package #:wasm-protocol/tests)
 
+(deftest nodes-keep-their-position
+  (flet ((at (node) (multiple-value-list (node-position node))))
+    (let* ((mod (read-wat (format nil "(module~%  (rec (type $a (func))~%       (type $b (func)))~%  (func (export \"f\")~%    i32.const 1~%    (drop (i32.const 2))~%    drop))")))
+           (fields (module-fields mod))
+           (body (func-body (first (module-funcs mod)))))
+      (ok (equal '(1 1) (at mod)))
+      (ok (equal '(2 3) (at (first fields))))
+      (ok (equal '((2 8) (3 8)) (mapcar #'at (rec-group-types (first fields)))) "types of a rec group")
+      (ok (equal '((4 3) (4 3)) (mapcar #'at (rest fields))) "the inline export is written in the func")
+      (ok (equal '((5 5) (6 11) (6 5) (7 5)) (mapcar #'at body)) "the ( of a folded instruction")
+      (ok (wasm-equal mod (read-wat (write-wat mod))) "no part of WASM-EQUAL")
+      (ok (equal '(nil nil) (at (first (module-fields (read-wasm (write-wasm mod)))))) "none in a binary"))
+    (ok (equal '(nil nil) (at (first (read-wat-forms '((nop)))))) "none in forms")
+    (ok (equal '(1 2) (at (first (read-wat-input " nop")))) "REPL input")))
+
 (deftest folded-equals-flat
   (ok (same-p "(module (func (result i32) (i32.add (i32.const 1) (i32.const 2))))"
               "(module (func (result i32) i32.const 1 i32.const 2 i32.add))"))

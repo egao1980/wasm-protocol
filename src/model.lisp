@@ -24,10 +24,32 @@ the initarg is the keyword named like SLOT."
      (defmethod node-slots append ((object ,name)) ',(mapcar #'first slots))
      ',name))
 
-(define-node wasm-node (model-object)
-  ((comments node-comments)
-   (trailing-comments node-trailing-comments))
-  "A field, an instruction or a module: carries leading and trailing comments.")
+(defstruct (source-mark (:constructor make-source-mark (line column operands)) (:copier nil))
+  "Where and how a node was written. OPERANDS: how many instructions the
+parentheses of an instruction held before it, nested ones included; :PLAIN
+without parentheses; NIL for a field."
+  line column operands)
+
+(defclass wasm-node (model-object)
+  ((comments :initarg :comments :reader node-comments :initform nil)
+   (trailing-comments :initarg :trailing-comments :reader node-trailing-comments :initform nil)
+   (source :initform nil :accessor node-source))
+  (:documentation "A field, an instruction or a module: carries leading and trailing comments."))
+
+(defmethod node-slots append ((object wasm-node))
+  ;; not SOURCE: where a node was written is no part of what it is
+  '(comments trailing-comments))
+
+(defun node-position (node)
+  "Line and column (from 1) where the module, field or instruction NODE starts in
+the WAT text it was read from, as two values; NIL and NIL for a node built from
+forms, a binary or by hand. No part of WASM-EQUAL. A field that an abbreviation
+expands to (an inline export) has the position of the field written."
+  (check-type node wasm-node)
+  (let ((mark (node-source node)))
+    (if mark
+        (values (source-mark-line mark) (source-mark-column mark))
+        (values nil nil))))
 
 (define-node comment (model-object)
   ((kind comment-kind :line)

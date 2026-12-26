@@ -393,6 +393,13 @@ type's range (\"memory size\", \"table size\"). TABLE is accepted for callers."
       (syntax-error-at tok "unknown operator ~A" (tok-text tok)))
     info))
 
+(defun mark-source (node where &optional operands)
+  "NODE, remembering that it was written at WHERE (see SOURCE-MARK)."
+  (multiple-value-bind (line column) (position-of where)
+    (when (or line operands)
+      (setf (node-source node) (make-source-mark line column operands))))
+  node)
+
 (defun make-instr (info args &optional comments)
   (make-instance 'instruction :op (op-info-keyword info) :args args :comments comments))
 
@@ -411,7 +418,7 @@ Values: the instructions and the stop token (NIL when C ran out)."
                (return (values (nreverse out) item)))
               ((kw-p item)
                (cnext c)
-               (push (parse-flat item c) out))
+               (push (mark-source (parse-flat item c) item :plain) out))
               (t (unexpected item)))))))
 
 (defun check-end-label (c label)
@@ -499,6 +506,12 @@ the try_table."
 
 (defun parse-folded (group)
   "The instructions of folded GROUP, unfolded: operands first, then the op."
+  (let ((instrs (parse-folded-group group)))
+    (mark-source (first (last instrs)) group (1- (length instrs)))
+    instrs))
+
+(defun parse-folded-group (group)
+  "PARSE-FOLDED without the source mark of the op."
   (let ((leading (drain))
         (c (group-cursor group))
         (*pending* '()))
@@ -927,7 +940,7 @@ comptype)."
                (expect-end gc)
                (setf (slot-value def 'comments) leading
                      (slot-value def 'trailing-comments) (drain))
-               (push def types)))
+               (push (mark-source def item) types)))
     (list (make-instance 'rec-group :types (nreverse types)))))
 
 (defun check-duplicate-locals (use locals where)
@@ -1264,6 +1277,8 @@ offsets (see *WIDE-OFFSETS*)."
                    (let ((*refs* '()) (*type-uses* '()) (*wide-offsets* '())
                          (*func* nil) (*labels* '()))
                      (let ((nodes (parse-field item leading ctx)))
+                       (dolist (node nodes)
+                         (mark-source node item))
                        (note-fields ctx nodes)
                        (setf fields (revappend nodes fields)
                              refs (append *refs* refs)
@@ -1468,7 +1483,7 @@ head and $ID (the id token or NIL)."
   "The module of the (module ...) GROUP."
   (let* ((*pending* '())
          (c (enter group)))
-    (parse-module-body c (opt-id c) leading)))
+    (mark-source (parse-module-body c (opt-id c) leading) group)))
 
 (defun parse-module-items (items)
   "The module of top-level ITEMS: one (module ...) or bare fields."
