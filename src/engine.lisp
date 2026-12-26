@@ -310,14 +310,9 @@ values."
       (require-capability engine :step 'invoke))
     (when fuel
       (require-capability engine :fuel 'invoke))
-    (let ((params (mapcar #'cdr (func-type-params (extern-type f)))))
-      (unless (and (listp args) (= (length args) (length params)))
-        (error 'wasm-value-error
-               :value args
-               :message (format nil "arity mismatch: ~D argument~:P, expected ~D"
-                                (if (listp args) (length args) 0) (length params))))
-      (let ((converted (let ((context (invocable-context instance function)))
-                         (mapcar (lambda (arg param) (to-wasm-value arg param context)) args params))))
-        (if step
-            (step-call f converted :fuel fuel :max-depth max-depth)
-            (call-function f converted :fuel fuel :max-depth max-depth))))))
+    (let ((converted (to-wasm-values args (mapcar #'cdr (func-type-params (extern-type f)))
+                                     :context (invocable-context instance function)
+                                     :noun "argument")))
+      (if step
+          (step-call f converted :fuel fuel :max-depth max-depth)
+          (call-function f converted :fuel fuel :max-depth max-depth)))))

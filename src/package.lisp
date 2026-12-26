@@ -316,6 +316,7 @@
    #:wat
    #:wat-forms
    #:wat-readtable
-   #:wat-reader-error))
+   #:wat-reader-error
+   #:to-wasm-values))
 
 (in-package #:wasm-protocol)

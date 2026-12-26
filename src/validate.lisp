@@ -419,6 +419,15 @@ types are read in its own context."
         (tag (let ((a (type-use-sig new-ctx (tag-type-use new) nil))
                    (b (type-use-sig old-ctx (tag-type-use old) nil)))
                (not (func-types-equivalent-across-p a mine b theirs))))
+        (type-def (let ((n (position new mine))
+                        (m (and theirs (position old theirs))))
+                    (not (and n m
+                              (let ((a (svref (context-identities mine) n)))
+                                (and a (eq a (svref (context-identities theirs) m))))))))
+        (rec-group (let ((news (rec-group-types new))
+                         (olds (rec-group-types old)))
+                     (or (/= (length news) (length olds))
+                         (some (lambda (a b) (type-changed-p a b new-ctx old-ctx)) news olds))))
         (t nil)))))
 
 (defun field-references (field)

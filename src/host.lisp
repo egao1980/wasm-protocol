@@ -47,14 +47,6 @@ when TYPE names a type index (a host type has no type context)."
 (defmethod extern-type-identity ((function host-function))
   (host-type-identity function (host-function-type function)))
 
-(defun convert-host-results (results types)
-  (unless (and (listp results) (= (length results) (length types)))
-    (error 'wasm-value-error
-           :value results
-           :message (format nil "arity mismatch: ~D result~:P, expected ~D"
-                            (if (listp results) (length results) 0) (length types))))
-  (mapcar #'to-wasm-value results types))
-
 (defmethod call-function ((function host-function) args &key fuel max-depth)
   "Call the host function. A Lisp error that is not a trap, uncaught exception,
 host error or not-supported is signalled again as wasm-host-error from a handler
@@ -64,7 +56,7 @@ function again). A wasm-exception passes through as it is, so a wasm try_table
 above can catch it. Results are converted against the result types outside the
 handler."
   (declare (ignore fuel max-depth))
-  (convert-host-results
+  (to-wasm-values
    (block call
      (loop
        (block attempt
@@ -86,7 +78,9 @@ handler."
                              (return-from attempt)))))))
            (return-from call
              (multiple-value-list (apply (host-function-function function) args)))))))
-   (func-type-results (host-function-type function))))
+   (func-type-results (host-function-type function))
+   :noun
+   "result"))
 
 ;;; Tags and exceptions (3.0 slice 4)
 
@@ -120,13 +114,7 @@ values or a value that does not fit."
   (unless (typep tag 'tag-extern)
     (error 'wasm-value-error :message "type mismatch: not a tag" :value tag))
   (let ((params (mapcar #'cdr (func-type-params (extern-type tag)))))
-    (unless (and (listp values) (= (length values) (length params)))
-      (error 'wasm-value-error
-             :value values
-             :message (format nil "arity mismatch: ~D value~:P, expected ~D"
-                              (if (listp values) (length values) 0) (length params))))
-    (make-instance 'exception-object :tag tag
-                                     :values (mapcar #'to-wasm-value values params))))
+    (make-instance 'exception-object :tag tag :values (to-wasm-values values params))))
 
 (defun throw-exception (tag &rest values)
   "Signal, with ERROR, a wasm-exception of a new exception-object of TAG and

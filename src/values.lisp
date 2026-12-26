@@ -271,6 +271,19 @@ wasm-value-error when VALUE does not fit; an unknown designator is an error."
                  value
                  (type-mismatch))))))))
 
+(defun to-wasm-values (values types &key context (noun "value"))
+  "VALUES, a list of Lisp values, as a fresh list of wasm values of TYPES, one per
+type (TO-WASM-VALUE, with CONTEXT). Signals wasm-value-error: \"arity mismatch\"
+for another number of values (NOUN names them in the message) or no list,
+\"type mismatch\" for a value that does not fit."
+  (let ((count (if (listp values) (length values) 0)))
+    (unless (and (listp values) (= count (length types)))
+      (error 'wasm-value-error
+             :value values
+             :message (format nil "arity mismatch: ~D ~A~P, expected ~D"
+                              count noun count (length types))))
+    (mapcar (lambda (value type) (to-wasm-value value type context)) values types)))
+
 (defun wasm-value-equal (a b)
   "Integers by =, wasm-floats by kind and bits, i31s by value, everything else
 by EQL."

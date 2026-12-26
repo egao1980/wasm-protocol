@@ -237,8 +237,9 @@ with SIGNAL; unhandled, the call goes on."))
     (unless restart
       (error 'control-error))
     (invoke-restart restart frame
-                    (convert-host-results values
-                                          (func-type-results (extern-type (frame-function frame)))))))
+                    (to-wasm-values values
+                                    (func-type-results (extern-type (frame-function frame)))
+                                    :noun "result"))))
 
 (defun step-into (&optional condition)
   "Go on to the next instruction, into calls."

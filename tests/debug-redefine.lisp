@@ -95,7 +95,7 @@ not called and the instance's module stays."
 (deftest debug-redefine-refusals
   (ok (refused-p "(i32.const 1)" "not module fields"))
   (ok (refused-p "(module (func))" "not module fields"))
-  (ok (refused-p "(import `m` `f` (func))" "cannot add an import to a live instance" "(module)"))
+  (ok (refused-p "(import `m` `f` (func))" "cannot add an import to a live instance"))
   (ok (refused-p "(start $f)" "cannot add a start to a live instance"))
   (ok (refused-p "(func $f (result i64) (i64.const 1))" "type of a live field cannot change")
       "function results")
@@ -108,6 +108,19 @@ not called and the instance's module stays."
       "global mutability")
   (ok (refused-p "(table $tb 1 externref)" "type of a live field cannot change")
       "table ref type"))
+
+(deftest debug-redefine-refuses-type-changes
+  (let ((text "(module (type $s (struct (field i32))) (rec (type $a (struct)) (type $b (struct (field (ref $a))))))"))
+    (ok (refused-p "(type $s (struct (field i64)))" "type of a live field cannot change" text)
+        "a type definition")
+    (let* ((instance (live-instance text))
+           (old (find-if (lambda (f) (typep f 'rec-group)) (module-fields (instance-module instance)))))
+      (flet ((redefine (group-text)
+               (let ((new (first (module-fields (read-wat group-text)))))
+                 (caught (redefine-fields instance (list new) :replaces (list (cons new old)))))))
+        (ok (access-error-p (redefine "(module (rec (type $a (array i8)) (type $b (struct (field (ref $a))))))")
+                            "type of a live field cannot change")
+            "a rec group")))))
 
 (deftest debug-redefine-validation-errors
   (dolist (source '("(func $f (result i32) (i64.const 1))"

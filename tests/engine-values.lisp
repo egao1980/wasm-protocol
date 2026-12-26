@@ -139,6 +139,26 @@
 
 ;;; WebAssembly 3.0 slice 5 (wasm-protocol#34): v128 values, one unsigned integer.
 
+(deftest value-lists-convert
+  (let ((values (to-wasm-values (list -1 3/2 :null) (list :i32 (make-val-type :f64) :funcref))))
+    (ok (= (to-wasm-value -1 :i32) (first values)))
+    (ok (wasm-value-equal (to-wasm-value 3/2 :f64) (second values)))
+    (ok (eq :null (third values))))
+  (ok (null (to-wasm-values '() '())) "no values, no types")
+  (flet ((message (values types &rest keys)
+           (let ((c (caught (apply #'to-wasm-values values types keys))))
+             (and (typep c 'wasm-value-error) (wasm-value-error-message c)))))
+    (ok (equal "arity mismatch: 1 value, expected 2" (message '(1) '(:i32 :i32))))
+    (ok (equal "arity mismatch: 0 results, expected 1" (message '() '(:i32) :noun "result")))
+    (ok (equal "arity mismatch: 0 values, expected 1" (message 5 '(:i32))) "not a list")
+    (ok (equal "type mismatch" (message '(1 1/2) '(:i32 :i32)))))
+  (let ((module (read-wat "(module (type $a (func)) (type $b (func (param i32))))"))
+        (f (make-host-function '((:i32) ()) #'identity)))
+    (flet ((ref-to (n) (make-instance 'ref-type :heap-type (make-idx n) :nullable t)))
+      (ok (equal (list f) (to-wasm-values (list f) (list (ref-to 1)) :context module))
+          "a type index is read in CONTEXT")
+      (ok (typep (caught (to-wasm-values (list f) (list (ref-to 0)) :context module)) 'wasm-value-error)))))
+
 (deftest v128-values-convert
   (ok (eql 0 (to-wasm-value 0 :v128)))
   (ok (eql (1- (expt 2 128)) (to-wasm-value (1- (expt 2 128)) :v128)) "the unsigned range")
