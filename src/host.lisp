@@ -47,7 +47,7 @@ when TYPE names a type index (a host type has no type context)."
 (defmethod extern-type-identity ((function host-function))
   (host-type-identity function (host-function-type function)))
 
-(defmethod call-function ((function host-function) args &key fuel max-depth)
+(defmethod call-function ((function host-function) args &key fuel max-depth on-start)
   "Call the host function. A Lisp error that is not a trap, uncaught exception,
 host error or not-supported is signalled again as wasm-host-error from a handler
 of the original (its restarts stay live), with :CALL *CURRENT-CALL* and the
@@ -55,7 +55,7 @@ restarts USE-VALUE (a list of results) and RETRY-INSTRUCTION (call the host
 function again). A wasm-exception passes through as it is, so a wasm try_table
 above can catch it. Results are converted against the result types outside the
 handler."
-  (declare (ignore fuel max-depth))
+  (declare (ignore fuel max-depth on-start))
   (to-wasm-values
    (block call
      (loop

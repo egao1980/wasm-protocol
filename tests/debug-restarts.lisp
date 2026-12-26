@@ -125,3 +125,16 @@
     (ok (typep (caught (invoke instance function '(1) :step t)) 'wasm-value-error)
         "arguments are checked as for a plain invoke")
     (ok (= 1 (length (logged engine :step-call))))))
+
+(deftest debug-invoke-on-start
+  (let* ((frame (stop-frame *avg* :at 2 :locals '(10 0)))
+         (instance (frame-instance frame))
+         (function (frame-function frame))
+         (calls '()))
+    (flet ((note-call (call) (push call calls)))
+      (ok (equal '(41) (invoke instance function '(1 3) :on-start #'note-call)))
+      (ok (equal '(:the-call) calls) "the engine hands its call over")
+      (ok (equal '(42) (invoke instance function '(1 3) :step t :on-start #'note-call)))
+      (ok (equal '(:the-stepped-call :the-call) calls) "also with :step")
+      (invoke instance (make-host-function '(() ()) (lambda () (values))) '() :on-start #'note-call)
+      (ok (= 2 (length calls)) "a host function has no call of its own"))))

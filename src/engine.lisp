@@ -23,9 +23,13 @@ extern's type indices refer to (the module that defined it)."))
   (:documentation "Engine: instantiate MODULE with EXTERNS, one checked extern per
 import in import order. Returns a wasm-instance."))
 
-(defgeneric call-function (function args &key fuel max-depth)
+(defgeneric call-function (function args &key fuel max-depth on-start)
   (:documentation "Call FUNCTION with ARGS (wasm values). Returns a list of values.
-Engine for its functions; the protocol for host functions."))
+Engine for its functions; the protocol for host functions. ON-START, a function
+or NIL: the engine calls it in the calling thread with the wasm-call the function
+runs in (a new one, or the running one it joins), before the first instruction. A
+host function has no wasm-call of its own, and an engine without wasm-calls none
+at all: they ignore ON-START."))
 
 (defgeneric instance-exports (instance)
   (:documentation "Engine: a list of (name . extern), in export order."))
@@ -298,12 +302,13 @@ INSTANTIATE recorded, else the instance's module), else NIL."
 
 (declaim (ftype function step-call))
 
-(defun invoke (instance function args &key fuel max-depth step)
+(defun invoke (instance function args &key fuel max-depth step on-start)
   "Call FUNCTION (an export name, a function index or a function-extern) of
 INSTANCE with ARGS, Lisp values converted against its params. FUEL and MAX-DEPTH
 bound this call (NIL: the engine's). STEP true: the call runs under STEP-CALL
-(capability :step), stopping before its first instruction. Returns a list of
-values."
+(capability :step), stopping before its first instruction. ON-START: a function
+called with the wasm-call before its first instruction, so another thread can
+interrupt exactly this call (see CALL-FUNCTION). Returns a list of values."
   (let ((f (invocable instance function))
         (engine (instance-engine instance)))
     (when step
@@ -313,6 +318,5 @@ values."
     (let ((converted (to-wasm-values args (mapcar #'cdr (func-type-params (extern-type f)))
                                      :context (invocable-context instance function)
                                      :noun "argument")))
-      (if step
-          (step-call f converted :fuel fuel :max-depth max-depth)
-          (call-function f converted :fuel fuel :max-depth max-depth)))))
+      (funcall (if step #'step-call #'call-function)
+               f converted :fuel fuel :max-depth max-depth :on-start on-start))))
