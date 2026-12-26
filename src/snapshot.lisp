@@ -88,6 +88,7 @@ changed."
   instance
   (map nil)
   (names nil)
+  (type-idxs (make-hash-table :test 'eq))
   (seen (make-hash-table :test 'eq)))
 
 (defun func-space-ensure (space)
@@ -110,14 +111,32 @@ changed."
             (func-space-map space) map)))
   space)
 
-(defun space-value-constant (value val-type space)
-  "The constant instructions (a list) for VALUE of VAL-TYPE, or NIL when it has
-none. A GC struct or array becomes struct.new / array.new_fixed over its fields;
-one reached twice (shared, or a cycle) has no constant form."
-  (etypecase val-type
+(defun space-type-idx (space def gc-value)
+  "The idx (by $name) of GC-VALUE's type definition DEF in the types of SPACE's
+module, or NIL: DEF itself, else the same canonical type (a struct or array made
+by another module, #42)."
+  (let ((idxs (func-space-type-idxs space)))
+    (multiple-value-bind (idx known) (gethash def idxs)
+      (if known
+          idx
+          (setf (gethash def idxs)
+                (let* ((module (instance-module (func-space-instance space)))
+                       (types (module-types module))
+                       (k (or (position def types)
+                              (let ((id (value-type-identity gc-value)))
+                                (and id (position id (context-identities module)
+                                                  :end (length types)))))))
+                  (and k (make-idx k :name (type-def-name (nth k types))))))))))
+
+(defun constant-step (value type space)
+  "Values: the instructions (a list) that finish VALUE of TYPE, a val-type or a
+packed storage type, and the (value . type) parts to write before them. NIL when
+VALUE has no constant form."
+  (etypecase type
+    (keyword (list (const-insn :i32.const (wasm-signed value 32))))
     (num-type
-     (let* ((kind (num-type-kind val-type))
-            (v (to-wasm-value value val-type)))
+     (let* ((kind (num-type-kind type))
+            (v (to-wasm-value value type)))
        (list (ecase kind
                (:i32 (const-insn :i32.const (wasm-signed v 32)))
                (:i64 (const-insn :i64.const (wasm-signed v 64)))
@@ -125,7 +144,7 @@ one reached twice (shared, or a cycle) has no constant form."
                (:f64 (const-insn :f64.const (wasm-float-bits v)))
                (:v128 (const-insn :v128.const v))))))
     (ref-type
-     (let ((heap (ref-type-heap-type val-type)))
+     (let ((heap (ref-type-heap-type type)))
        (cond ((eq value :null) (list (const-insn :ref.null heap)))
              ((and (not (eq heap :extern)) (typep value 'function-extern))
               (func-space-ensure space)
@@ -133,60 +152,63 @@ one reached twice (shared, or a cycle) has no constant form."
                 (and k (list (const-insn :ref.func
                                          (make-idx k :name (svref (func-space-names space) k)))))))
              ((typep value '(or i31 gc-struct gc-array))
-              (let ((insns (gc-value-constant value space)))
-                (and insns
-                     (if (eq heap :extern)
-                         (append insns (list (make-instance 'instruction :op :extern.convert_any)))
-                         insns))))
+              (multiple-value-bind (own parts) (gc-value-step value space)
+                (values (if (and own (eq heap :extern))
+                            (append own (list (make-instance 'instruction :op :extern.convert_any)))
+                            own)
+                        parts)))
              (t nil))))))
 
-(defun gc-value-constant (value space)
-  "The constant instructions building the i31, struct or array VALUE, or NIL.
-A struct or array is found by its type definition in the instance's module, else
-by its identity (VALUE-TYPE-IDENTITY) among that module's types. NIL also for a
-struct or array reachable twice from the values being saved: a constant would
-build two copies where the instance has one object, so EQ-ness would be lost; the
-caller signals WASM-SNAPSHOT-VALUE-ERROR, and USE-NULL saves ref.null instead."
-  (flet ((op (op &rest args) (make-instance 'instruction :op op :args args))
-         (field-insns (field element)
-           (let ((storage (field-type-storage field)))
-             (if (keywordp storage)
-                 (list (const-insn :i32.const (wasm-signed element 32)))
-                 (space-value-constant element storage space))))
-         (type-index (def gc-value)
-           ;; The definition itself, else the same canonical type in this module (a
-           ;; struct or array made by another module, #42).
-           (let ((module (instance-module (func-space-instance space))))
-             (or (position def (module-types module))
-                 (let ((id (value-type-identity gc-value)))
-                   (and id (position id (context-identities module)
-                                     :end (length (module-types module))))))))
-         (type-idx (k)
-           ;; Type K of the instance's module, by its $name when it has one.
-           (let ((module (instance-module (func-space-instance space))))
-             (make-idx k :name (type-def-name (nth k (module-types module)))))))
+(defun space-value-constant (value val-type space)
+  "The constant instructions (a list) for VALUE of VAL-TYPE, or NIL when it has
+none. A GC struct or array becomes struct.new / array.new_fixed over its fields;
+one reached twice (shared, or a cycle) has no constant form. The nesting of GC
+objects costs no control stack (#70): WORK holds the instructions and the
+(value . type) parts still to write, in order."
+  (let ((insns '())
+        (work (list (cons value val-type))))
+    (loop while work
+          do (let ((item (pop work)))
+               (if (consp item)
+                   (multiple-value-bind (own parts) (constant-step (car item) (cdr item) space)
+                     (unless own (return-from space-value-constant nil))
+                     (setf work (append parts own work)))
+                   (push item insns))))
+    (nreverse insns)))
+
+(defun gc-value-step (value space)
+  "CONSTANT-STEP of the i31, struct or array VALUE. NIL when its module lacks the
+type. NIL also for a struct or array reachable twice from the values being saved:
+a constant would build two copies where the instance has one object, so EQ-ness
+would be lost; the caller signals WASM-SNAPSHOT-VALUE-ERROR, and USE-NULL saves
+ref.null instead."
+  (flet ((op (op &rest args) (list (make-instance 'instruction :op op :args args)))
+         (first-visit-p ()
+           (let ((seen (func-space-seen space)))
+             (and (not (gethash value seen))
+                  (setf (gethash value seen) t)))))
     (cond ((typep value 'i31)
-           (list (const-insn :i32.const (i31-value value)) (op :ref.i31)))
-          ((gethash value (func-space-seen space)) nil)
+           (values (op :ref.i31)
+                   (list (cons (i31-value value) :i32))))
+          ((not (first-visit-p)) nil)
+          ((typep value 'gc-struct)
+           (let* ((def (gc-struct-type value))
+                  (idx (space-type-idx space def value)))
+             (and idx
+                  (values (op :struct.new idx)
+                          (loop for field in (struct-type-fields (type-def-type def))
+                                for i from 0
+                                collect (cons (gc-struct-field value i)
+                                              (field-type-storage field)))))))
           (t
-           (setf (gethash value (func-space-seen space)) t)
-           (if (typep value 'gc-struct)
-               (let* ((def (gc-struct-type value))
-                      (k (type-index def value))
-                      (parts (and k (loop for field in (struct-type-fields (type-def-type def))
-                                          for i from 0
-                                          collect (or (field-insns field (gc-struct-field value i))
-                                                      (return-from gc-value-constant nil))))))
-                 (and k (append (apply #'append parts) (list (op :struct.new (type-idx k))))))
-               (let* ((def (gc-array-type value))
-                      (k (type-index def value))
-                      (field (array-type-field (type-def-type def)))
-                      (n (gc-array-length value))
-                      (parts (and k (loop for i below n
-                                          collect (or (field-insns field (gc-array-element value i))
-                                                      (return-from gc-value-constant nil))))))
-                 (and k (append (apply #'append parts)
-                                (list (op :array.new_fixed (type-idx k) n))))))))))
+           (let* ((def (gc-array-type value))
+                  (idx (space-type-idx space def value))
+                  (storage (field-type-storage (array-type-field (type-def-type def))))
+                  (n (gc-array-length value)))
+             (and idx
+                  (values (op :array.new_fixed idx n)
+                          (loop for i below n
+                                collect (cons (gc-array-element value i) storage)))))))))
 
 (defun value-constant (value val-type instance)
   "The constant instructions (a list) that build VALUE, a wasm value of VAL-TYPE as
@@ -317,8 +339,14 @@ Reads in bounded chunks."
         (table
          (let ((extern (instance-extern instance :table table-k)))
            (push (list table-k extern field) tables)
-           (push (copy-node field :limits (copy-node (table-limits field)
-                                                     :minimum (table-size extern)))
+           ;; The generated segments hold every non-null element, so the
+           ;; default of a nullable type is null: an init would come back in
+           ;; the elements that are null now (#69).
+           (push (copy-node field
+                            :limits (copy-node (table-limits field) :minimum (table-size extern))
+                            :init (if (ref-type-nullable (table-ref-type field))
+                                      nil
+                                      (table-init field)))
                  fields))
          (incf table-k))
         (data-segment
