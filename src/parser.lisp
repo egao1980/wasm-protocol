@@ -1243,9 +1243,13 @@ comptype)."
       ((or func table memory global tag) (setf (mctx-defined ctx) t))
       (start (setf (mctx-start ctx) t)))))
 
-(defun ctx-for-fields (fields)
+(defun ctx-for-fields (fields redefine)
+  "The reader context of fields added after FIELDS. With REDEFINE the definitions
+of FIELDS do not refuse an import: VALIDATE-FIELDS and REDEFINE-FIELDS do, with
+their own messages (#25)."
   (let ((ctx (make-mctx)))
     (note-fields ctx fields)
+    (when redefine (setf (mctx-defined ctx) nil))
     ctx))
 
 (defun parse-module-fields (c ctx)
@@ -1568,7 +1572,7 @@ MODULE is not modified."
            (values (parse-module-items items) :module nil))
           ((field-group-p first)
            (multiple-value-bind (fields refs uses wide)
-               (parse-module-fields c (ctx-for-fields old-fields))
+               (parse-module-fields c (ctx-for-fields old-fields redefine))
              (let ((replaces (and redefine (redefinitions old-fields fields))))
                ;; NEW takes OLD's place, so names and inline-export targets
                ;; both resolve to OLD's index; the rest are appended.

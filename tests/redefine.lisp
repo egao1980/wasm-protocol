@@ -145,6 +145,20 @@ NIL; checked against VALIDATE-MODULE on the merged fields."
                'wat-syntax-error)
         "a name defined twice in the input itself is still a duplicate")))
 
+(deftest redefine-reads-imports
+  (let ((mod (m "(module (func $f))"))
+        (import "(import `env` `g` (func $g))"))
+    (ok (syntax-error-of (read-input import :module mod)) "without :redefine: a syntax error")
+    (destructuring-bind (fields kind replaces) (read-input import :module mod :redefine t)
+      (ok (and (eq :fields kind) (null replaces) (typep (first fields) 'wasm-import)))
+      (let ((c (validation-error-of (validate-fields fields mod :replaces replaces))))
+        (ok (and c (search "import after function" (wasm-validation-error-message c)))
+            "the validator refuses it: it would renumber $f")))
+    (let ((fields (first (read-input "(global $k (import `env` `k`) i32)" :module mod :redefine t))))
+      (ok (eq fields (validate-fields fields mod)) "an import that renumbers nothing is accepted"))
+    (ok (syntax-error-of (read-input "(func $h) (import `env` `g` (func))" :module mod :redefine t))
+        "after a definition of the input itself: still a syntax error")))
+
 (deftest redefine-third-value
   (let ((mod (m *redefine-wat*)))
     (ok (null (third (read-input "(func $new)" :module mod :redefine t)))
