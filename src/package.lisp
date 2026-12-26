@@ -317,6 +317,9 @@
    #:wat-forms
    #:wat-readtable
    #:wat-reader-error
-   #:to-wasm-values))
+   #:to-wasm-values
+   #:node-position
+   #:define-wat-macro
+   #:wat-macroexpand))
 
 (in-package #:wasm-protocol)

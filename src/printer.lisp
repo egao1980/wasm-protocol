@@ -200,24 +200,26 @@ first; a .wast result with NaN-pattern lanes in its own shape."
     ((:block :loop :try_table)
      (emit-line "~A" (block-header insn))
      (indented
-       (mapc #'print-flat (instruction-body insn))
+       (print-instrs (instruction-body insn))
        (emit-comments (node-trailing-comments insn)))
      (emit-line "end"))
     (:if
      (emit-line "~A" (block-header insn))
      (indented
-       (mapc #'print-flat (instruction-body insn))
+       (print-instrs (instruction-body insn))
        (emit-comments (node-trailing-comments insn)))
      (when (or (instruction-else insn) (instruction-else-trailing-comments insn))
        (emit-line "else")
        (indented
-         (mapc #'print-flat (instruction-else insn))
+         (print-instrs (instruction-else insn))
          (emit-comments (instruction-else-trailing-comments insn))))
      (emit-line "end"))
     (t (emit-line "~A" (plain-text insn)))))
 
-(defstruct (tree (:constructor make-tree (insn operands pushes)) (:copier nil))
-  insn operands pushes)
+(defstruct (tree (:constructor make-tree (insn operands pushes &optional plain)) (:copier nil))
+  "INSN with the trees of its OPERANDS. PLAIN: written without parentheses, so it
+is no operand."
+  insn operands pushes plain)
 
 (defun type-use-shape (use)
   (values (length (type-use-params use)) (length (type-use-results use))))
@@ -251,23 +253,60 @@ first; a .wast result with NaN-pattern lanes in its own shape."
              (values (op-info-pops info) (op-info-pushes info))
              (values nil nil))))))
 
+(defun tree-size (tree)
+  "How many instructions TREE holds."
+  (1+ (reduce #'+ (tree-operands tree) :key #'tree-size)))
+
+(defun written-operands (insn)
+  "The SOURCE-MARK-OPERANDS of INSN, or NIL when it was not read from text."
+  (let ((mark (node-source insn)))
+    (and mark (source-mark-operands mark))))
+
+(defun canonical-tree-count (pops stack)
+  "POPS when that many trees of STACK leave one value each, else 0."
+  (if (and pops
+           (loop repeat pops
+                 for rest = stack then (rest rest)
+                 always (and rest
+                             (eql 1 (tree-pushes (first rest)))
+                             (not (tree-plain (first rest))))))
+      pops
+      0))
+
+(defun written-tree-count (written stack)
+  "How many trees of STACK hold the last WRITTEN instructions, or 0 when none do
+exactly (WRITTEN is :PLAIN, or the instructions around it have changed)."
+  (if (eq written :plain)
+      0
+      (loop with size = 0
+            for count from 0
+            for rest = stack then (rest rest)
+            for tree = (first rest)
+            when (= size written) return count
+            when (or (null tree) (tree-plain tree) (> size written)) return 0
+            do (incf size (tree-size tree)))))
+
 (defun fold-seq (instrs)
   "Trees over INSTRS: each instruction takes contiguous preceding trees as
-operands, so unfolding the trees gives INSTRS back in order."
+operands, so unfolding the trees gives INSTRS back in order. In style :SOURCE an
+instruction read from text takes those it was written with."
   (let ((stack '()))
     (dolist (insn instrs (nreverse stack))
-      (multiple-value-bind (pops pushes) (stack-shape insn)
-        (let ((avail (loop for tree in stack while (eql 1 (tree-pushes tree)) count t)))
-          (if (and pops (plusp pops) (<= pops avail))
-              (let ((operands (reverse (subseq stack 0 pops))))
-                (setf stack (cons (make-tree insn operands pushes) (nthcdr pops stack))))
-              (push (make-tree insn '() pushes) stack)))))))
+      (let ((written (and (eq *style* :source) (written-operands insn))))
+        (multiple-value-bind (pops pushes) (stack-shape insn)
+          (let ((count (if written
+                           (written-tree-count written stack)
+                           (canonical-tree-count pops stack))))
+            (setf stack (cons (make-tree insn (reverse (subseq stack 0 count)) pushes (eq written :plain))
+                              (nthcdr count stack)))))))))
 
 (defun print-folded-seq (instrs)
   (mapc #'print-tree (fold-seq instrs)))
 
 (defun print-tree (tree)
   (let ((insn (tree-insn tree)))
+    (when (tree-plain tree)
+      (return-from print-tree (print-flat insn)))
     (emit-comments (node-comments insn))
     (case (instruction-op insn)
       ((:block :loop :try_table)
@@ -450,14 +489,16 @@ supertypes, else (sub final? idx* comptype)."
                  (lambda () (mapc #'print-field (module-fields module)))))))
 
 (defun write-wat (object &key stream (style :folded) module)
-  "Print OBJECT as WAT in STYLE :folded or :flat: a wasm-module, a field, an
-instruction, a list of fields or instructions, or a type on one line (a val-type
+  "Print OBJECT as WAT in STYLE :folded, :flat or :source: a wasm-module, a field,
+an instruction, a list of fields or instructions, or a type on one line (a val-type
 such as i32 or (ref null $t); a func-type, struct-type or array-type as
 (func ...), (struct ...), (array ...); a type-use as its (type ...), (param ...)
-and (result ...) parts). MODULE, a wasm-module, gives instructions printed outside
-it its functions and types, so call and struct.new fold. Returns a string when
-STREAM is NIL, else OBJECT. Anything else signals a TYPE-ERROR."
-  (check-type style (member :folded :flat))
+and (result ...) parts). :FOLDED folds every instruction whose operands allow it,
+:FLAT none; :SOURCE folds an instruction read from text as it was written there
+and any other as :FOLDED does. MODULE, a wasm-module, gives instructions printed
+outside it its functions and types, so call and struct.new fold. Returns a string
+when STREAM is NIL, else OBJECT. Anything else signals a TYPE-ERROR."
+  (check-type style (member :folded :flat :source))
   (flet ((emit (out)
            (let ((*out* out) (*indent* 0) (*style* style)
                  (*funcs* (if module (module-index-space module :func) *funcs*))

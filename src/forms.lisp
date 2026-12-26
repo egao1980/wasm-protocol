@@ -126,11 +126,53 @@ the lexer drops it from text."
               (char= #\@ (char text 0))
               (string/= text "@custom")))))
 
+(defvar *form-words*
+  '("module" "param" "result" "local" "then" "else" "end" "offset" "item" "mut" "ref" "struct"
+    "array" "field" "sub" "final" "catch" "catch_ref" "catch_all" "catch_all_ref")
+  "Words that head a WAT group and are neither a module field nor an instruction.")
+
+(defvar *wat-macros* (make-hash-table :test 'eq)
+  "Symbol -> expander of the macros DEFINE-WAT-MACRO defines.")
+
+(defconstant +wat-macro-depth+ 200
+  "How many macro calls may expand inside one another's expansion.")
+
+(defvar *expanding* 0 "How many macro expansions the form being read is in.")
+
+(defun wat-macro (form)
+  "The expander of the macro call FORM, or NIL when it is none."
+  (and (consp form) (symbolp (first form)) (values (gethash (first form) *wat-macros*))))
+
+(defun wat-splice (value)
+  "The items VALUE stands for: a run-time argument of WAT, or an expansion."
+  (cond ((null value) '())
+        ((or (atom value) (symbolp (first value))) (list value))
+        (t (copy-list value))))
+
+(defun wat-macroexpand (form)
+  "The list of items the WAT form FORM stands for: while an item is a call of a
+DEFINE-WAT-MACRO macro, its expansion takes its place. Calls inside the items
+stay. A FORM that is no macro call gives (FORM)."
+  (labels ((expand (form depth)
+             (let ((expander (wat-macro form)))
+               (cond ((null expander) (list form))
+                     ((not (proper-list-p form)) (malformed-form form "not a proper list"))
+                     ((>= depth +wat-macro-depth+)
+                      (malformed-form form "macro calls expand without end"))
+                     (t (mapcan (lambda (item) (expand item (1+ depth)))
+                                (wat-splice (funcall expander form))))))))
+    (expand form 0)))
+
 (defun form-items (forms)
-  "The items of the list FORMS, annotation groups dropped."
+  "The items of the list FORMS, macro calls expanded, annotation groups dropped."
   (loop for form in forms
-        unless (annotation-form-p form)
-          collect (form-item form)))
+        nconc (cond ((wat-macro form)
+                     (let ((*expanding* (1+ *expanding*)))
+                       (when (> *expanding* +wat-macro-depth+)
+                         (malformed-form form "macro calls expand without end"))
+                       (form-items (wat-macroexpand form))))
+                    ((annotation-form-p form) '())
+                    (t (list (form-item form))))))
 
 (defun form-item (form)
   "The token or group FORM stands for."
@@ -162,11 +204,12 @@ the lexer drops it from text."
   "Read ITEMS, a list of top-level WAT items written as Lisp forms, as
 READ-WAT-INPUT reads text: same keys, kinds (:module :fields :instructions) and
 values. A list is a group, a list headed by a keyword a directive ((:id t),
-(:token t), (:comment t), (:block-comment t)), a symbol one token named by its
-name (downcased when it has no lower-case letter), an integer its decimal
-text, a float its exact value, a string or octet vector a WAT string.
-Malformed forms signal WAT-SYNTAX-ERROR with line and column NIL. Nothing is
-interned or evaluated."
+(:token t), (:comment t), (:block-comment t)), a list headed by the name of a
+DEFINE-WAT-MACRO macro its expansion, a symbol one token named by its name
+(downcased when it has no lower-case letter), an integer its decimal text, a
+float its exact value, a string or octet vector a WAT string. Malformed forms
+signal WAT-SYNTAX-ERROR with line and column NIL. Nothing is interned, and
+nothing but the macros evaluated."
   (declare (type (or null func) func))
   (read-items (forms-items items) :module module :redefine redefine :func func))
 
@@ -183,13 +226,36 @@ interned or evaluated."
 
 (defun wat-literal-p (arg)
   "ARG of WAT is a WAT item taken as written."
-  (or (atom arg) (keywordp (first arg)) (wat-word-p (first arg))))
+  (or (atom arg) (keywordp (first arg)) (wat-word-p (first arg)) (and (wat-macro arg) t)))
 
-(defun wat-splice (value)
-  "The items the run-time VALUE of a WAT argument adds."
-  (cond ((null value) '())
-        ((or (atom value) (symbolp (first value))) (list value))
-        (t (copy-list value))))
+(defun define-wat-expander (name expander)
+  "Make EXPANDER, a function of the whole form, the WAT macro NAME."
+  (when (or (null name) (keywordp name) (wat-word-p name)
+            (member (symbol-token-text (symbol-name name)) *form-words* :test #'string=))
+    (error 'type-error :datum name :expected-type '(and symbol (not (satisfies wat-word-p)))))
+  (setf (gethash name *wat-macros*) expander)
+  name)
+
+(defmacro define-wat-macro (name lambda-list &body body)
+  "Define NAME, a symbol that is no WAT word, as a macro over WAT forms. A group
+(NAME ...) in the forms READ-WAT-FORMS and WAT read, at any depth, is replaced by
+what BODY returns with LAMBDA-LIST (a destructuring lambda list) bound to the
+unevaluated rest of the group: one item when that is an atom or a list headed by
+a symbol, otherwise a list of items spliced in, NIL for nothing. Outer calls
+expand first, and expansions are expanded again. WAT text names no Lisp symbol,
+so it never calls a macro. The model holds the expansion only."
+  (check-type name symbol)
+  (multiple-value-bind (doc body)
+      (if (and (stringp (first body)) (rest body))
+          (values (list (first body)) (rest body))
+          (values '() body))
+    (let ((form (gensym "FORM")))
+      `(eval-when (:compile-toplevel :load-toplevel :execute)
+         (define-wat-expander ',name
+             (lambda (,form)
+               ,@doc
+               (destructuring-bind ,lambda-list (rest ,form)
+                 ,@body)))))))
 
 (defmacro wat (&rest args)
   "Read WAT items written in place as forms (READ-WAT-FORMS). Leading

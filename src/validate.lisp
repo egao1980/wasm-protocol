@@ -39,7 +39,11 @@
     (when path (format stream " (~{~(~A~)~^ ~})" path))
     (format stream ": ~A" (wasm-validation-error-message condition))
     (when (or expected actual)
-      (format stream ": expected ~A, got ~A" (types-text expected) (types-text actual)))))
+      (format stream ": expected ~A, got ~A" (types-text expected) (types-text actual)))
+    (let ((node (or insn (wasm-validation-error-field condition))))
+      (when (typep node 'wasm-node)
+        (multiple-value-bind (line column) (node-position node)
+          (when line (format stream " (line ~D, column ~D)" line column)))))))
 
 ;;; Field checks. Each takes the context, the field and the mode (:module or
 ;;; :fields); the field-set rules differ by mode.
@@ -340,7 +344,10 @@ A handler that invokes SKIP-FIELD goes on with the next field."
   (check-type module wasm-module)
   (let ((fields (module-fields module))
         (*identity-cache* (make-hash-table :test 'eq)))
-    (check-fields (make-context fields module) fields :module)
+    (stack-telemetry:with-span ("wasm.validate"
+                                :kind :internal
+                                :attributes (list "wasm.fields" (length fields)))
+      (check-fields (make-context fields module) fields :module))
     module))
 
 (defun type-instructions (instructions &key module (results nil results-p) locals)

@@ -38,7 +38,8 @@
 
 (defun code-idx (arm value space &optional aux)
   "Share a compact operand and its name fixup within its scope. AUX is
-the owning function for a local or the actual target for a label."
+the owning function for a local or the enclosing targets, innermost first, for a
+label."
   (if arm
       (let* ((pools (rs-index-pools *rs*))
              (scope (or aux space))
@@ -182,7 +183,7 @@ index, then a u64 offset."
 
 (defun label-idx (cur stack &optional arm)
   (let ((depth (in-u32 cur)))
-    (code-idx arm depth :label (nth depth stack))))
+    (code-idx arm depth :label stack)))
 
 (defun note-data-count-use (start)
   (unless (rs-data-count-use *rs*)
@@ -634,9 +635,27 @@ expr (a table with an init expression)."
     table))
 
 (defun set-cell-names (cells map)
-  (loop for (i . name) in map
+  (loop for (i . name) in (unique-names map)
         for cell = (nth i cells)
         when cell do (setf (car cell) name)))
+
+(defun unique-names (map)
+  "The name MAP ((index . name) ...) of one index space with every name different,
+so printed text reads back: a name seen before becomes NAME.1, NAME.2, ..."
+  (let ((names (make-hash-table :test 'equal))
+        (next (make-hash-table :test 'equal)))
+    (loop for (nil . name) in map
+          do (incf (gethash name names 0)))
+    (if (= (hash-table-count names) (length map))
+        map
+        (loop with seen = (make-hash-table :test 'equal)
+              for (index . name) in map
+              collect (cons index
+                            (if (gethash name seen)
+                                (loop for new = (format nil "~A.~D" name (incf (gethash name next 0)))
+                                      unless (gethash new names)
+                                        return (progn (setf (gethash new names) 1) new))
+                                (progn (setf (gethash name seen) t) name)))))))
 
 (defun apply-names (table)
   (let ((funcs (space-vector :func (rs-funcs *rs*)))
@@ -648,7 +667,7 @@ expr (a table with an init expression)."
                       (cons 9 (coerce (rs-datas *rs*) 'vector))
                       (cons 11 (space-vector :tag (rs-tags *rs*))))))
     (flet ((set-names (id vector)
-             (loop for (index . name) in (gethash id table)
+             (loop for (index . name) in (unique-names (gethash id table))
                    for node = (nth-or-nil index vector)
                    when node do (setf (slot-value node 'name) name))))
       (setf (rs-module-name *rs*) (gethash 0 table))
@@ -676,9 +695,21 @@ expr (a table with an init expression)."
             for def = (nth-or-nil ti types)
             when (and def (typep (type-def-type def) 'struct-type))
               do (loop with fields = (struct-type-fields (type-def-type def))
-                       for (fi . name) in map
+                       for (fi . name) in (unique-names map)
                        for field = (nth fi fields)
                        when field do (setf (slot-value field 'name) name))))))
+
+(defun visible-label (targets depth)
+  "The label of the DEPTH-th of TARGETS, or NIL when it has none or one nearer has
+the same: a branch written with that name would go to the nearer one."
+  (flet ((label (target)
+           (and (typep target '(or instruction code-control)) (instruction-label target))))
+    (let ((name (label (nth depth targets))))
+      (and name
+           (loop repeat depth
+                 for target in targets
+                 never (equal name (label target)))
+           name))))
 
 (defun fill-idx-names ()
   (let ((funcs (space-vector :func (rs-funcs *rs*)))
@@ -694,7 +725,7 @@ expr (a table with an init expression)."
           do (setf (slot-value idx 'name)
                    (case space
                      (:func (let ((f (nth-or-nil value funcs))) (and f (func-name f))))
-                     (:label (and (typep aux '(or instruction code-control)) (instruction-label aux)))
+                     (:label (visible-label aux value))
                      (:field (let* ((types (rs-types *rs*))
                                     (n (idx-value aux))
                                     (def (and (integerp n) (nth-or-nil n types)))
@@ -845,14 +876,9 @@ CACHE holds the numbered nodes of the sections and expressions seen so far."
     (binary-error cur 4 "unknown binary version"))
   (setf (bin-cur-pos cur) 8))
 
-(defun read-wasm (source &key (names t) (comments t) compact)
-  "Read SOURCE (an octet vector, a binary input stream read to its end, or a
-pathname) as a WebAssembly (3.0) binary module. NAMES applies the name section,
-COMMENTS the cl-stack.comments section; otherwise they stay custom-section fields.
-With COMPACT true, decode function bodies directly into opaque code. Use
-FUNC-CODE to traverse them or FUNC-BODY to request an instruction tree."
-  (let* ((octets (source-octets source))
-         (cur (make-bin-cur octets 0 (length octets)))
+(defun decode-module (octets names comments compact)
+  "READ-WASM of an octet vector."
+  (let* ((cur (make-bin-cur octets 0 (length octets)))
          (*rs* (make-rstate :cur cur :compact compact))
          (*custom-section-name* nil))
     (read-header cur octets)
@@ -905,6 +931,22 @@ FUNC-CODE to traverse them or FUNC-BODY to request an instruction tree."
           (dolist (func (rs-funcs *rs*))
             (setf (slot-value func 'body) (pack-code (slot-value func 'body)))))
         module))))
+
+(defun read-wasm (source &key (names t) (comments t) compact)
+  "Read SOURCE (an octet vector, a binary input stream read to its end, or a
+pathname) as a WebAssembly (3.0) binary module. NAMES applies the name section,
+COMMENTS the cl-stack.comments section; otherwise they stay custom-section fields.
+A name that an index space has twice (Rust builds do) becomes NAME.1, NAME.2, ...
+where it is repeated, so WRITE-WAT prints text that reads back. With COMPACT true,
+decode function bodies directly into opaque code. Use FUNC-CODE to traverse them
+or FUNC-BODY to request an instruction tree. Telemetry span wasm.read, without
+the time to get the octets."
+  (let ((octets (source-octets source)))
+    (stack-telemetry:with-span ("wasm.read"
+                                :kind :internal
+                                :attributes (list "wasm.octets" (length octets)
+                                                  "wasm.compact" (and compact t)))
+      (decode-module octets names comments compact))))
 
 (defun module-binary-form (module &key (names t) (comments t))
   "A fresh module: what MODULE reads back as after WRITE-WASM with the same NAMES

@@ -1,5 +1,12 @@
 (in-package #:wasm-protocol/tests)
 
+(deftest validation-errors-name-the-line
+  (flet ((report (text)
+           (handler-case (progn (validate-module (read-wat text)) nil)
+             (wasm-validation-error (c) (princ-to-string c)))))
+    (ok (contains "(line 2, column 3)" (report (format nil "(module (func~%  (drop (nop))))"))) "the instruction")
+    (ok (contains "(line 2, column 1)" (report (format nil "(module~%(func (result i32)))"))) "else the field")))
+
 ;;; Slice 3: validation and the typing of a bare instruction sequence (wasm-protocol#3).
 
 (defun validation-error-p (condition)

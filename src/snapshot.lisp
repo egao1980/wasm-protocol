@@ -59,7 +59,8 @@ modified. The default method signals wasm-not-supported.")
       (let ((calls (engine-calls engine)))
         (when calls
           (error 'wasm-call-running :instance instance :calls calls)))
-      (build-snapshot instance))))
+      (stack-telemetry:with-span ("wasm.snapshot" :kind :internal)
+        (build-snapshot instance)))))
 
 ;;; Helpers
 
