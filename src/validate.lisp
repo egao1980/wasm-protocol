@@ -200,6 +200,70 @@ arrays by their element."
      (and (typep super 'array-type)
           (field-matches-p (array-type-field sub) (array-type-field super) types)))))
 
+(defun walk-comp-types (function comp)
+  "Call FUNCTION on each value type composite type COMP writes, in order."
+  (flet ((field (f)
+           (let ((storage (field-type-storage f)))
+             (unless (keywordp storage) (funcall function storage)))))
+    (typecase comp
+      (func-type (dolist (p (func-type-params comp)) (funcall function (cdr p)))
+                 (dolist (r (func-type-results comp)) (funcall function r)))
+      (struct-type (mapc #'field (struct-type-fields comp)))
+      (array-type (field (array-type-field comp))))))
+
+(defun walk-use-types (function use &optional insn)
+  "Call FUNCTION on each value type type use USE (or NIL) writes inline, and INSN."
+  (when use
+    (dolist (p (type-use-params use)) (funcall function (cdr p) insn))
+    (dolist (r (type-use-results use)) (funcall function r insn))))
+
+(defun walk-declared-types (function field)
+  "Call FUNCTION on each value type the declaration of FIELD (or of what it
+imports) writes, and NIL: the types its users see."
+  (typecase field
+    (wasm-import (walk-declared-types function (import-desc field)))
+    (func (walk-use-types function (func-type-use field)))
+    (tag (walk-use-types function (tag-type-use field)))
+    (global (funcall function (global-val-type field) nil))
+    (table (funcall function (table-ref-type field) nil))
+    (element-segment (funcall function (elem-ref-type field) nil))))
+
+(defun walk-field-types (function field)
+  "Call FUNCTION on each value type or bare heap type FIELD (no type definition)
+writes and the instruction it is in, or NIL: the declaration first, then locals
+and expressions in order."
+  (labels ((walk (instrs) (walk-immediates #'visit instrs :recursive t))
+           (visit (op a b insn)
+             ;; An unnamed index comes as an integer from compact code: ask for the
+             ;; idx object only for the opcodes with a heap type.
+             (flet ((heap () (if (integerp a) (first (instruction-args insn)) a)))
+               (case op
+                 ((:block :loop :if :try_table)
+                  (walk-use-types function (instruction-block-type insn) insn))
+                 (:select (dolist (type a) (funcall function type insn)))
+                 (:ref.null (when a (funcall function (heap) insn)))
+                 ((:ref.test :ref.cast) (funcall function a insn))
+                 ((:br_on_cast :br_on_cast_fail)
+                  (funcall function b insn)
+                  (funcall function (third (instruction-args insn)) insn))
+                 ((:call_ref :return_call_ref
+                   :struct.new :struct.new_default :struct.get :struct.get_s :struct.get_u :struct.set
+                   :array.new :array.new_default :array.new_fixed :array.new_data :array.new_elem
+                   :array.get :array.get_s :array.get_u :array.set :array.fill :array.init_data
+                   :array.init_elem)
+                  (funcall function (heap) insn))
+                 (:array.copy (funcall function a insn) (funcall function b insn))
+                 ((:call_indirect :return_call_indirect) (walk-use-types function b insn))))))
+    (walk-declared-types function field)
+    (typecase field
+      (func (dolist (l (func-locals field)) (funcall function (cdr l) nil))
+            (walk (func-code field)))
+      (global (walk (global-init field)))
+      (table (walk (table-init field)))
+      (element-segment (walk (elem-offset field))
+                       (dolist (item (elem-items field)) (walk item)))
+      (data-segment (walk (data-offset field))))))
+
 (defun check-type-def (ctx def)
   "Type definition DEF: its type indices below the end of its rec group, at
 most one supertype, defined before it, not final, and matched by DEF."
@@ -208,15 +272,7 @@ most one supertype, defined before it, not final, and matched by DEF."
     (multiple-value-bind (start size) (if n (type-group-bounds types n) (values 0 (length types)))
       (let ((bound (+ start size))
             (comp (type-def-type def)))
-        (flet ((vt (type) (check-heap-type ctx type nil bound))
-               (field (f)
-                 (let ((storage (field-type-storage f)))
-                   (unless (keywordp storage) (check-heap-type ctx storage nil bound)))))
-          (typecase comp
-            (func-type (dolist (p (func-type-params comp)) (vt (cdr p)))
-                       (dolist (r (func-type-results comp)) (vt r)))
-            (struct-type (mapc #'field (struct-type-fields comp)))
-            (array-type (field (array-type-field comp)))))
+        (walk-comp-types (lambda (type) (check-heap-type ctx type nil bound)) comp)
         (let ((supers (type-def-supertypes def)))
           (when (rest supers)
             (invalid ctx "multiple supertypes" nil))
@@ -236,52 +292,10 @@ most one supertype, defined before it, not final, and matched by DEF."
 types). Checked before anything else, as the reference interpreter checks types
 when it reads them. A type definition sees the types before it and itself."
   (declare (ignore mode))
-  (labels ((vt (type &optional insn) (check-heap-type ctx type insn))
-           (use (use &optional insn)
-             (when use
-               (dolist (p (type-use-params use)) (vt (cdr p) insn))
-               (dolist (r (type-use-results use)) (vt r insn))))
-           (walk (instrs) (walk-immediates #'visit instrs :recursive t))
-           (visit (op a b insn)
-             ;; Heap type checks distinguish IDX objects from integers.
-             ;; Ask for the original shape only for type-bearing opcodes.
-             (flet ((heap () (if (integerp a) (first (instruction-args insn)) a)))
-               (case op
-                 ((:block :loop :if :try_table) (use (instruction-block-type insn) insn))
-                 (:select (dolist (type a) (vt type insn)))
-                 (:ref.null (when a (vt (heap) insn)))
-                 ((:call_ref :return_call_ref)
-                  (vt (make-instance 'ref-type :heap-type (heap)) insn))
-                 ((:ref.test :ref.cast) (vt a insn))
-                 ((:br_on_cast :br_on_cast_fail) (vt b insn) (vt (third (instruction-args insn)) insn))
-                 ((:struct.new :struct.new_default :struct.get :struct.get_s :struct.get_u :struct.set
-                   :array.new :array.new_default :array.new_fixed :array.new_data :array.new_elem
-                   :array.get :array.get_s :array.get_u :array.set :array.fill :array.init_data
-                   :array.init_elem)
-                  (vt (heap) insn))
-                 (:array.copy (vt a insn) (vt b insn))
-                 ((:call_indirect :return_call_indirect) (use b insn))))))
-    (typecase field
-      (type-def (check-type-def ctx field))
-      (rec-group (dolist (def (rec-group-types field)) (check-type-def ctx def)))
-      (wasm-import
-       (let ((desc (import-desc field)))
-         (etypecase desc
-           (func (use (func-type-use desc)))
-           (table (vt (table-ref-type desc)))
-           (memory nil)
-           (global (vt (global-val-type desc)))
-           (tag (use (tag-type-use desc))))))
-      (func (use (func-type-use field))
-            (dolist (l (func-locals field)) (vt (cdr l)))
-            (walk (func-code field)))
-      (global (vt (global-val-type field)) (walk (global-init field)))
-      (tag (use (tag-type-use field)))
-      (table (vt (table-ref-type field)) (walk (table-init field)))
-      (element-segment (vt (elem-ref-type field))
-                       (walk (elem-offset field))
-                       (dolist (item (elem-items field)) (walk item)))
-      (data-segment (walk (data-offset field))))))
+  (typecase field
+    (type-def (check-type-def ctx field))
+    (rec-group (dolist (def (rec-group-types field)) (check-type-def ctx def)))
+    (t (walk-field-types (lambda (type insn) (check-heap-type ctx type insn)) field))))
 
 (defparameter *phases*
   '((t . check-field-types)
@@ -405,11 +419,6 @@ types are read in its own context."
         (tag (let ((a (type-use-sig new-ctx (tag-type-use new) nil))
                    (b (type-use-sig old-ctx (tag-type-use old) nil)))
                (not (func-types-equivalent-across-p a mine b theirs))))
-        (type-def (let ((n (position new mine))
-                        (m (and theirs (position old theirs))))
-                    (not (and n m
-                              (let ((a (svref (context-identities mine) n)))
-                                (and a (eq a (svref (context-identities theirs) m))))))))
         (t nil)))))
 
 (defun field-references (field)
@@ -450,35 +459,91 @@ its instructions, its type uses and its own references."
                    (:type-data (add :type a) (add :data b))
                    (:type-elem (add :type a) (add :elem b))
                    (:type-type (add :type a) (add :type b))))))
-      (typecase field
-        (func (use (func-type-use field)) (walk (func-code field)))
-        (wasm-import (case (import-kind field)
-                       (:func (use (func-type-use (import-desc field))))
-                       (:tag (use (tag-type-use (import-desc field))))))
-        (global (walk (global-init field)))
-        (tag (use (tag-type-use field)))
-        (table (walk (table-init field)))
-        (element-segment (add :table (elem-table field))
-                         (walk (elem-offset field))
-                         (dolist (item (elem-items field)) (walk item)))
-        (data-segment (add :memory (data-memory field)) (walk (data-offset field)))
-        (wasm-export (add (export-kind field) (export-index field)))
-        (start (add :func (start-func field)))))
+      (flet ((type-ref (type &optional insn)
+               (declare (ignore insn))
+               (let ((heap (if (typep type 'ref-type) (ref-type-heap-type type) type)))
+                 (when (typep heap 'idx) (add :type heap)))))
+        (typecase field
+          (type-def (dolist (super (type-def-supertypes field)) (add :type super))
+                    (walk-comp-types #'type-ref (type-def-type field)))
+          (rec-group (dolist (def (rec-group-types field))
+                       (setf refs (append (field-references def) refs))))
+          (t (walk-field-types #'type-ref field)))
+        (typecase field
+          (func (use (func-type-use field)) (walk (func-code field)))
+          (wasm-import (case (import-kind field)
+                         (:func (use (func-type-use (import-desc field))))
+                         (:tag (use (tag-type-use (import-desc field))))))
+          (global (walk (global-init field)))
+          (tag (use (tag-type-use field)))
+          (table (walk (table-init field)))
+          (element-segment (add :table (elem-table field))
+                           (walk (elem-offset field))
+                           (dolist (item (elem-items field)) (walk item)))
+          (data-segment (add :memory (data-memory field)) (walk (data-offset field)))
+          (wasm-export (add (export-kind field) (export-index field)))
+          (start (add :func (start-func field))))))
     refs))
 
+(defun changed-types (ctx old-ctx)
+  "The indices of OLD-CTX's type definitions that name another type in CTX. A type
+changes with every type its rec group refers to."
+  (let ((new (context-identities (ctx-types ctx)))
+        (old (context-identities (ctx-types old-ctx))))
+    (loop for n below (length (type-defs-of (vctx-fields old-ctx)))
+          for id = (and (< n (length new)) (svref new n))
+          unless (and id (eq id (svref old n)))
+            collect n)))
+
+(defun declares-changed-type-p (field types)
+  "What users of FIELD see of it names one of TYPES, an EQL table of type indices."
+  (let* ((node (if (typep field 'wasm-import) (import-desc field) field))
+         (use (typecase node (func (func-type-use node)) (tag (tag-type-use node))))
+         (index (and use (type-use-index use))))
+    (when (and index (gethash (idx-number index) types))
+      (return-from declares-changed-type-p t))
+    (walk-declared-types (lambda (type insn)
+                           (declare (ignore insn))
+                           (let ((heap (and (typep type 'ref-type) (ref-type-heap-type type))))
+                             (when (and (typep heap 'idx) (gethash (idx-value heap) types))
+                               (return-from declares-changed-type-p t))))
+                         node)
+    nil))
+
+(defun changed-targets (replaces module ctx)
+  "The (space . index) of each field of MODULE whose type changes with REPLACES, as
+the keys of an EQUAL table: the replaced ones, the type definitions built on a
+replaced one, and the declarations that name such a type (#71)."
+  (let ((old-ctx (make-context (module-fields module) module))
+        (types (make-hash-table))
+        (targets (make-hash-table :test 'equal)))
+    (flet ((target (field)
+             (let ((target (field-target ctx field)))
+               (when target (setf (gethash target targets) t)))))
+      (loop for (new . old) in replaces
+            when (type-changed-p new old ctx old-ctx)
+              do (target new))
+      (when (some (lambda (entry) (typep (car entry) '(or type-def rec-group))) replaces)
+        (dolist (n (changed-types ctx old-ctx))
+          (setf (gethash n types) t
+                (gethash (cons :type n) targets) t))
+        (dolist (field (module-fields module))
+          (when (and (not (rassoc field replaces :test #'eq))
+                     (declares-changed-type-p field types))
+            (target field)))))
+    targets))
+
 (defun changed-dependents (replaces module ctx fields)
-  "MODULE's fields, other than FIELDS and the replaced ones, that refer to a
-replaced field whose type changed."
-  (let* ((old-ctx (and replaces (make-context (module-fields module) module)))
-         (targets (loop for (new . old) in replaces
-                        when (type-changed-p new old ctx old-ctx)
-                          collect (field-target ctx new))))
-    (when (setf targets (remove nil targets))
-      (loop for field in (module-fields module)
-            when (and (not (rassoc field replaces :test #'eq))
-                      (not (member field fields :test #'eq))
-                      (intersection targets (field-references field) :test #'equal))
-              collect field))))
+  "MODULE's fields, other than FIELDS and the replaced ones, that refer to a field
+whose type changed."
+  (when replaces
+    (let ((targets (changed-targets replaces module ctx)))
+      (when (plusp (hash-table-count targets))
+        (loop for field in (module-fields module)
+              when (and (not (rassoc field replaces :test #'eq))
+                        (not (member field fields :test #'eq))
+                        (some (lambda (ref) (gethash ref targets)) (field-references field)))
+                collect field)))))
 
 (defun validate-fields (fields module &key replaces)
   "Validate FIELDS (one field or a list) against MODULE without checking the rest
