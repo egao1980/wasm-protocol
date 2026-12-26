@@ -280,6 +280,7 @@ Short lists by task. The full contract, with every accessor and the exact rules,
 | `read-wasm` / `write-wasm` | The binary format: octets, a stream or a file. |
 | `module-binary-form` | What a module looks like after a save and load. |
 | `wasm-equal` | Structural equality of modules and nodes. |
+| `module-index-space` | The nodes of one index space (`:func`, `:global`, `:type`, …) as a vector, imports first, and how many are imports. |
 | `validate-module` | Check a whole module. |
 | `validate-fields` | Check new or redefined fields against a module. |
 | `type-instructions` | The types a bare instruction sequence takes and gives. |
@@ -294,7 +295,8 @@ An engine is any class that implements these. [wasm-backend-lisp](https://github
 |----------|--------------|
 | `instantiate` | Make a running instance of a module, with imports. |
 | `make-host-function` | A Lisp function a module can import. |
-| `invoke` | Call an exported function with Lisp values; results come back as a list. `:fuel` and `:max-depth` bound the call. |
+| `invoke` | Call an exported function with Lisp values; results come back as a list. `:fuel` and `:max-depth` bound the call; `:on-start` gets the running call before its first instruction. |
+| `to-wasm-value`, `to-wasm-values` | One Lisp value, or a list with its count checked, converted to wasm types. |
 | `instance-export`, `instance-exports` | Look up what an instance exports. |
 | `global-value`, `memory-read`, `memory-write`, `memory-grow`, `table-ref`, `table-grow` | Read and change an instance's state from Lisp. |
 | `engine-capabilities` | What the engine can do: `:fuel`, `:live-frames`, `:step`, `:interrupt`, `:redefine`, `:snapshot`. |
@@ -315,7 +317,7 @@ A trap is WebAssembly's runtime error (divide by zero, out-of-bounds memory). Th
 | `redefine-fields` | Replace or add functions and globals on a live instance. |
 | `step-call`, `invoke … :step t` | Run a call one instruction at a time. |
 | `add-breakpoint`, `remove-breakpoint` | Stop at a function or an instruction. |
-| `interrupt-call` | Stop a running call from another thread. |
+| `interrupt-call` | Stop a running call from another thread. `invoke … :on-start` gives you the call to stop. |
 
 ### Conditions and restarts
 
