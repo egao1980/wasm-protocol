@@ -845,14 +845,9 @@ CACHE holds the numbered nodes of the sections and expressions seen so far."
     (binary-error cur 4 "unknown binary version"))
   (setf (bin-cur-pos cur) 8))
 
-(defun read-wasm (source &key (names t) (comments t) compact)
-  "Read SOURCE (an octet vector, a binary input stream read to its end, or a
-pathname) as a WebAssembly (3.0) binary module. NAMES applies the name section,
-COMMENTS the cl-stack.comments section; otherwise they stay custom-section fields.
-With COMPACT true, decode function bodies directly into opaque code. Use
-FUNC-CODE to traverse them or FUNC-BODY to request an instruction tree."
-  (let* ((octets (source-octets source))
-         (cur (make-bin-cur octets 0 (length octets)))
+(defun decode-module (octets names comments compact)
+  "READ-WASM of an octet vector."
+  (let* ((cur (make-bin-cur octets 0 (length octets)))
          (*rs* (make-rstate :cur cur :compact compact))
          (*custom-section-name* nil))
     (read-header cur octets)
@@ -905,6 +900,20 @@ FUNC-CODE to traverse them or FUNC-BODY to request an instruction tree."
           (dolist (func (rs-funcs *rs*))
             (setf (slot-value func 'body) (pack-code (slot-value func 'body)))))
         module))))
+
+(defun read-wasm (source &key (names t) (comments t) compact)
+  "Read SOURCE (an octet vector, a binary input stream read to its end, or a
+pathname) as a WebAssembly (3.0) binary module. NAMES applies the name section,
+COMMENTS the cl-stack.comments section; otherwise they stay custom-section fields.
+With COMPACT true, decode function bodies directly into opaque code. Use
+FUNC-CODE to traverse them or FUNC-BODY to request an instruction tree. Telemetry
+span wasm.read, without the time to get the octets."
+  (let ((octets (source-octets source)))
+    (stack-telemetry:with-span ("wasm.read"
+                                :kind :internal
+                                :attributes (list "wasm.octets" (length octets)
+                                                  "wasm.compact" (and compact t)))
+      (decode-module octets names comments compact))))
 
 (defun module-binary-form (module &key (names t) (comments t))
   "A fresh module: what MODULE reads back as after WRITE-WASM with the same NAMES

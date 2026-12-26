@@ -344,7 +344,10 @@ A handler that invokes SKIP-FIELD goes on with the next field."
   (check-type module wasm-module)
   (let ((fields (module-fields module))
         (*identity-cache* (make-hash-table :test 'eq)))
-    (check-fields (make-context fields module) fields :module)
+    (stack-telemetry:with-span ("wasm.validate"
+                                :kind :internal
+                                :attributes (list "wasm.fields" (length fields)))
+      (check-fields (make-context fields module) fields :module))
     module))
 
 (defun type-instructions (instructions &key module (results nil results-p) locals)

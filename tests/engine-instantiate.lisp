@@ -166,3 +166,23 @@
   (let ((c (caught (inst "(module (import `h` `f` (func $f)) (start $f))"
                          :imports `(("h" . (("f" . ,(host '() '() (lambda () (error "no")))))))))))
     (ok (typep c 'wasm-host-error) "a host error in start")))
+
+(deftest long-operations-have-spans
+  (let ((stack-telemetry:*telemetry-backend* (stack-telemetry:make-recording-telemetry-backend)))
+    (flet ((spans () (reverse (stack-telemetry:recorded-spans stack-telemetry:*telemetry-backend*)))
+           (name (span) (stack-telemetry:telemetry-span-name span)))
+      (inst "(module (func))")
+      (destructuring-bind (validate instantiate) (spans)
+        (ok (equal '("wasm.validate" "wasm.instantiate") (mapcar #'name (list validate instantiate))))
+        (ok (equal (stack-telemetry:telemetry-span-id instantiate)
+                   (stack-telemetry:telemetry-span-parent-id validate))
+            "the validation is inside")
+        (ok (eq :ok (stack-telemetry:telemetry-span-status instantiate))))
+      (caught (inst "(module (import `h` `f` (func)))"))
+      (ok (eq :error (stack-telemetry:telemetry-span-status (first (last (spans))))) "a link error")
+      (let ((octets (write-wasm (module-of "(module (func))"))))
+        (read-wasm octets)
+        (let ((span (first (last (spans)))))
+          (ok (equal "wasm.read" (name span)))
+          (ok (search (list "wasm.octets" (length octets)) (stack-telemetry:telemetry-span-attributes span)
+                      :test #'equalp)))))))
