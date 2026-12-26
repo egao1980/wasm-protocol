@@ -71,9 +71,10 @@ wasm-interrupted at its next instruction.")
 (defgeneric frame-operands (frame)
   (:documentation "Engine: FRAME's operand stack, bottom first, as a list."))
 (defgeneric frame-entry-p (frame)
-  (:documentation "Engine: true when FRAME can be restarted from its entry."))
+  (:documentation "Engine: true for a frame entered from Lisp: the outermost
+one, or one a host function called back into."))
 (defgeneric frame-live-p (frame)
-  (:documentation "Engine: true while FRAME's call is stopped in it."))
+  (:documentation "Engine: true while FRAME's activation is on its call's stack."))
 
 (defgeneric frame-local (frame local)
   (:documentation "The value of LOCAL (an index or a name string) of FRAME. The
@@ -237,8 +238,9 @@ with SIGNAL; unhandled, the call goes on."))
     (unless restart
       (error 'control-error))
     (invoke-restart restart frame
-                    (convert-host-results values
-                                          (func-type-results (extern-type (frame-function frame)))))))
+                    (to-wasm-values values
+                                    (func-type-results (extern-type (frame-function frame)))
+                                    :noun "result"))))
 
 (defun step-into (&optional condition)
   "Go on to the next instruction, into calls."
@@ -260,11 +262,12 @@ with SIGNAL; unhandled, the call goes on."))
   (:documentation "A breakpoint on FUNCTION at INSTRUCTION (a node of its body), or
 at its entry when INSTRUCTION is NIL. Engines may subclass it."))
 
-(defgeneric step-call (function args &key fuel max-depth)
+(defgeneric step-call (function args &key fuel max-depth on-start)
   (:documentation "Engine (:step): call FUNCTION with ARGS (wasm values),
-signalling wasm-stepped before its first instruction. A list of values.")
-  (:method (function args &key fuel max-depth)
-    (declare (ignore function args fuel max-depth))
+signalling wasm-stepped before its first instruction. ON-START as in
+CALL-FUNCTION, before that signal. A list of values.")
+  (:method (function args &key fuel max-depth on-start)
+    (declare (ignore function args fuel max-depth on-start))
     (reserved-not-supported 'step-call)))
 
 (defgeneric add-breakpoint (function &optional instruction)

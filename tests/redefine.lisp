@@ -92,6 +92,50 @@
       (ok (eq (first (module-globals mod)) (cdr (first replaces))))
       (ok (= 0 (idx-value (arg1 (first (func-body (second fields))))))))))
 
+(defun redefinition-error (module-text redefinition)
+  "The WASM-VALIDATION-ERROR of VALIDATE-FIELDS for REDEFINITION in MODULE-TEXT, or
+NIL; checked against VALIDATE-MODULE on the merged fields."
+  (let ((mod (m module-text)))
+    (destructuring-bind (fields kind replaces) (read-input redefinition :module mod :redefine t)
+      (declare (ignore kind))
+      (let* ((merged (make-instance 'wasm-module
+                                    :fields (wasm-protocol::merge-fields (module-fields mod) fields replaces)))
+             (whole (validation-error-of (validate-module merged)))
+             (part (validation-error-of (validate-fields fields mod :replaces replaces))))
+        (ok (eq (null whole) (null part)) "validate-module agrees")
+        part))))
+
+(deftest-parametrize redefine-type-rechecks-its-users
+    ((module redefinition field) :ids ("value types" "cast" "supertype" "local" "global" "through another type"
+                                       "through a callee" "through a callee's type use" "rec group")
+     ;; #71: users that name the type in value types or type definitions only
+     ("(module (type $u (sub (struct (field i32)))) (type $t (sub $u (struct (field i32)))) (func $g (param (ref null $t)) (result (ref null $u)) (local.get 0)))"
+      "(type $t (sub (struct (field i64))))" 'func)
+     ("(module (type $u (sub (struct (field i32)))) (type $t (sub $u (struct (field i32)))) (func $g (param anyref) (result (ref $u)) (ref.cast (ref $t) (local.get 0))))"
+      "(type $t (sub (struct (field i64))))" 'func)
+     ("(module (type $u (sub (struct (field i32)))) (type $t (sub $u (struct (field i32)))))"
+      "(type $u (sub (struct (field i64))))" 'type-def)
+     ("(module (type $t (struct)) (func $g (result structref) (local $x (ref null $t)) (local.get $x)))"
+      "(type $t (array i8))" 'func)
+     ("(module (type $t (struct)) (import \"m\" \"n\" (global $n (ref null $t))) (global $m structref (global.get $n)))"
+      "(type $t (array i8))" 'global)
+     ("(module (type $u (struct)) (type $t (struct (field (ref null $u)))) (func $g (param (ref $t)) (result structref) (struct.get $t 0 (local.get 0))))"
+      "(type $u (array i8))" 'func)
+     ("(module (type $u (struct)) (func $h (result (ref null $u)) (unreachable)) (func $g (result structref) (call $h)))"
+      "(type $u (array i8))" 'func)
+     ("(module (type $f (func (result i32))) (func $h (type $f) (unreachable)) (func $g (result i32) (call $h)))"
+      "(type $f (func (result i64)))" 'func)
+     ("(module (type $u (struct)) (rec (type $a (struct (field (ref null $u)))) (type $b (struct (field (ref null $a))))) (func $g (param (ref $b)) (result structref) (struct.get $a 0 (ref.as_non_null (struct.get $b 0 (local.get 0))))))"
+      "(type $u (array i8))" 'func))
+  (let ((c (redefinition-error module redefinition)))
+    (ok c "refused")
+    (ok (and c (typep (wasm-validation-error-field c) field)) "names the user")))
+
+(deftest redefine-type-keeps-valid-users
+  (ok (null (redefinition-error "(module (type $t (struct (field i32))) (type $n (struct (field (ref null $t)))) (func $g (param (ref null $t)) (result (ref null $t)) (local.get 0)))"
+                                "(type $t (struct (field i64)))"))
+      "a change its users can take is accepted"))
+
 (deftest redefine-limits
   (let ((mod (m "(module (import `m` `f` (func $f)) (func $g))")))
     (ok (typep (syntax-error-of (read-wat-input "(func $f)" :module mod :redefine t))
@@ -100,6 +144,20 @@
     (ok (typep (syntax-error-of (read-wat-input "(func $g) (func $g)" :module mod :redefine t))
                'wat-syntax-error)
         "a name defined twice in the input itself is still a duplicate")))
+
+(deftest redefine-reads-imports
+  (let ((mod (m "(module (func $f))"))
+        (import "(import `env` `g` (func $g))"))
+    (ok (syntax-error-of (read-input import :module mod)) "without :redefine: a syntax error")
+    (destructuring-bind (fields kind replaces) (read-input import :module mod :redefine t)
+      (ok (and (eq :fields kind) (null replaces) (typep (first fields) 'wasm-import)))
+      (let ((c (validation-error-of (validate-fields fields mod :replaces replaces))))
+        (ok (and c (search "import after function" (wasm-validation-error-message c)))
+            "the validator refuses it: it would renumber $f")))
+    (let ((fields (first (read-input "(global $k (import `env` `k`) i32)" :module mod :redefine t))))
+      (ok (eq fields (validate-fields fields mod)) "an import that renumbers nothing is accepted"))
+    (ok (syntax-error-of (read-input "(func $h) (import `env` `g` (func))" :module mod :redefine t))
+        "after a definition of the input itself: still a syntax error")))
 
 (deftest redefine-third-value
   (let ((mod (m *redefine-wat*)))

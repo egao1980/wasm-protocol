@@ -43,9 +43,15 @@
 (defmethod extern-type ((function stub-func))
   (stub-func-type function))
 
-(defmethod step-call ((function stub-func) args &key fuel max-depth)
+(defmethod step-call ((function stub-func) args &key fuel max-depth on-start)
   (note (stub-func-engine function) :step-call function args fuel max-depth)
+  (when on-start (funcall on-start :the-stepped-call))
   (list 42))
+
+(defmethod call-function ((function stub-func) args &key fuel max-depth on-start)
+  (note (stub-func-engine function) :call-function function args fuel max-depth)
+  (when on-start (funcall on-start :the-call))
+  (list 41))
 
 (defmethod engine-redefine-fields ((instance stub-instance) fields replaces module)
   (note (instance-engine instance) :redefine instance fields replaces module)

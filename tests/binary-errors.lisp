@@ -32,6 +32,8 @@
   (ok (eql 0 (error-offset (bytes 0 97 115 110 1 0 0 0))) "bad magic")
   (ok (eql 4 (error-offset (bytes 0 97 115 109 2 0 0 0))) "bad version")
   (ok (eql 8 (error-offset (octets *header* #x7f 0))) "unknown section id")
+  (ok (eql 14 (error-offset (octets *header* 2 10 1 4 "ab" #xFF "c" 1 "f" 0 0)))
+      "malformed UTF-8 in an import's module name: the bad octet")
   (let ((offset (error-offset (octets *header* 1 5 1 #x60 0 0))))
     (ok (and (integerp offset) (<= 8 offset 14)) "section runs past the end"))
   (let ((c (binary-error-of (read-wasm (octets *header* 1 5 1 #x60 0 0)))))

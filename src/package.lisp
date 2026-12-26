@@ -244,6 +244,7 @@
    #:engine-redefine-fields
    ;; type index space (#18)
    #:module-type-space
+   #:module-index-space
    #:segment-dropped-p
    #:use-null
    #:wasm-snapshot-error
@@ -315,6 +316,7 @@
    #:wat
    #:wat-forms
    #:wat-readtable
-   #:wat-reader-error))
+   #:wat-reader-error
+   #:to-wasm-values))
 
 (in-package #:wasm-protocol)

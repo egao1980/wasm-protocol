@@ -709,40 +709,50 @@ expr (a table with an init expression)."
 
 ;;; The comments section
 
-(defun preorder-nth (instrs n)
-  "Resolve a comment target without materializing compact instructions."
-  (let ((i -1))
+(defun preorder-targets (instrs)
+  "A vector of the comment targets of code INSTRS in preorder: an instruction, or
+(arm . position) in code arms, whose instructions are not materialized."
+  (let ((targets (make-array 16 :adjustable t :fill-pointer 0)))
     (labels ((children (insn)
                (walk (instruction-body insn))
                (walk (instruction-else insn)))
              (walk (code)
                (if (code-arm-p code)
                    (dotimes (p (code-length code))
-                     (when (= (incf i) n) (return-from preorder-nth (cons code p)))
+                     (vector-push-extend (cons code p) targets)
                      (let ((payload (aref (code-arm-payloads code) p)))
                        (when (typep payload 'code-control) (children payload))))
                    (dolist (insn code)
-                     (when (= (incf i) n) (return-from preorder-nth insn))
+                     (vector-push-extend insn targets)
                      (children insn)))))
       (walk instrs)
-      nil)))
+      targets)))
+
+(defmacro memoized ((cache key) &body body)
+  "The value of BODY, a vector, computed once per KEY of the EQ table CACHE."
+  (let ((k (gensym "KEY")) (c (gensym "CACHE")))
+    `(let ((,k ,key) (,c ,cache))
+       (or (gethash ,k ,c)
+           (setf (gethash ,k ,c) (progn ,@body))))))
 
 (defun comment-section-nodes (section customs)
-  (ecase section
-    (:custom customs)
-    (:type (coerce (rs-types *rs*) 'list))
-    (:import (rs-imports *rs*))
-    (:func (rs-funcs *rs*))
-    (:table (rs-tables *rs*))
-    (:memory (rs-memories *rs*))
-    (:global (rs-globals *rs*))
-    (:tag (rs-tags *rs*))
-    (:export (rs-exports *rs*))
-    (:start (and (rs-start *rs*) (list (rs-start *rs*))))
-    (:elem (rs-elems *rs*))
-    (:data (rs-datas *rs*))))
+  "A vector of the nodes of SECTION in index order."
+  (coerce (ecase section
+            (:custom customs)
+            (:type (rs-types *rs*))
+            (:import (rs-imports *rs*))
+            (:func (rs-funcs *rs*))
+            (:table (rs-tables *rs*))
+            (:memory (rs-memories *rs*))
+            (:global (rs-globals *rs*))
+            (:tag (rs-tags *rs*))
+            (:export (rs-exports *rs*))
+            (:start (and (rs-start *rs*) (list (rs-start *rs*))))
+            (:elem (rs-elems *rs*))
+            (:data (rs-datas *rs*)))
+          'vector))
 
-(defun comment-expr (cur section field)
+(defun comment-expr (cur section field cache)
   "The code the expr byte names for FIELD of SECTION, or :NONE."
   (let ((expr (in-u8 cur)))
     (case expr
@@ -750,14 +760,17 @@ expr (a table with an init expression)."
       (1 (if (eq section :global) (global-init field) :none))
       (2 (if (eq section :elem) (elem-offset field) :none))
       (3 (if (eq section :elem)
-             (let ((k (in-u32 cur)))
-               (if (< k (length (elem-items field))) (nth k (elem-items field)) :none))
+             (let ((k (in-u32 cur))
+                   (items (memoized (cache field) (coerce (elem-items field) 'vector))))
+               (if (< k (length items)) (aref items k) :none))
              :none))
       (4 (if (eq section :data) (data-offset field) :none))
       (5 (if (eq section :table) (table-init field) :none))
       (t :none))))
 
-(defun comment-target (cur module customs)
+(defun comment-target (cur module customs cache)
+  "The node a comment entry names; the same (EQ) one for each entry that names it.
+CACHE holds the numbered nodes of the sections and expressions seen so far."
   (let ((at (bin-cur-pos cur))
         (tag (in-u8 cur)))
     (case tag
@@ -765,17 +778,17 @@ expr (a table with an init expression)."
       ((1 2)
        (let* ((section (car (rassoc (in-u8 cur) *comment-section-bytes*)))
               (index (progn (unless section (binary-error cur at "unknown section"))
-                            (in-u32 cur)))
-              (field (nth index (comment-section-nodes section customs))))
+                       (in-u32 cur)))
+              (nodes (memoized (cache section) (comment-section-nodes section customs)))
+              (field (nth-or-nil index nodes)))
          (unless field (binary-error cur at "comment target with no node"))
          (if (= tag 1)
              field
-             (let* ((instrs (comment-expr cur section field))
-                    (insn (if (eq instrs :none)
-                              (binary-error cur at "expression does not belong to the section")
-                              (preorder-nth instrs (in-u32 cur)))))
-               (unless insn (binary-error cur at "comment target with no node"))
-               insn))))
+             (let ((instrs (comment-expr cur section field cache)))
+               (when (eq instrs :none)
+                 (binary-error cur at "expression does not belong to the section"))
+               (or (nth-or-nil (in-u32 cur) (memoized (cache instrs) (preorder-targets instrs)))
+                   (binary-error cur at "comment target with no node"))))))
       (t (binary-error cur at "unknown comment target")))))
 
 (defun in-comment (cur)
@@ -786,7 +799,8 @@ expr (a table with an init expression)."
 
 (defun decode-comments-section (cur end module customs)
   "((node slot comments) ...) of the comments section, every target resolved."
-  (let ((seen '())
+  (let ((cache (make-hash-table :test 'eq))
+        (seen (make-hash-table :test 'eq)) ; node -> bit per slot
         (out '()))
     (with-bound (cur end)
       (let ((at (bin-cur-pos cur)))
@@ -794,17 +808,18 @@ expr (a table with an init expression)."
           (binary-error cur at "unknown comments section version")))
       (loop repeat (in-u32 cur)
             do (let* ((at (bin-cur-pos cur))
-                      (node (comment-target cur module customs))
-                      (slot (in-u8 cur)))
+                      (node (comment-target cur module customs cache))
+                      (slot (in-u8 cur))
+                      (slots (gethash node seen 0)))
                  (unless (or (< slot 2)
                              (and (= slot 2)
                                   (eq :if (typecase node
                                             (instruction (instruction-op node))
                                             (cons (aref (code-arm-ops (car node)) (cdr node)))))))
                    (binary-error cur at "bad comment slot ~D" slot))
-                 (when (member (cons node slot) seen :test #'equal)
+                 (when (logbitp slot slots)
                    (binary-error cur at "repeated comment target"))
-                 (push (cons node slot) seen)
+                 (setf (gethash node seen) (logior slots (ash 1 slot)))
                  (push (list node slot (in-vec cur (lambda () (in-comment cur)))) out))))
     (nreverse out)))
 

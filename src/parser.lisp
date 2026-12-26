@@ -128,11 +128,9 @@ malformed when their memory turns out to be an i32 memory.")
 
 (defun octets-string (octets where)
   "OCTETS decoded as strict UTF-8; malformed input is a WAT-SYNTAX-ERROR at WHERE."
-  (if (every (lambda (b) (< b 128)) octets)
-      (map 'string #'code-char octets)
-      (handler-case (encoding-protocol:decode-utf-8-strict octets)
-        (encoding-protocol:encoding-decode-error ()
-          (syntax-error-at where "malformed UTF-8 encoding")))))
+  (handler-case (encoding-protocol:decode-utf-8-strict octets)
+    (encoding-protocol:encoding-decode-error ()
+      (syntax-error-at where "malformed UTF-8 encoding"))))
 
 (defun string-bytes (tok)
   "The octets of string token TOK, escapes decoded."
@@ -1243,9 +1241,13 @@ comptype)."
       ((or func table memory global tag) (setf (mctx-defined ctx) t))
       (start (setf (mctx-start ctx) t)))))
 
-(defun ctx-for-fields (fields)
+(defun ctx-for-fields (fields redefine)
+  "The reader context of fields added after FIELDS. With REDEFINE the definitions
+of FIELDS do not refuse an import: VALIDATE-FIELDS and REDEFINE-FIELDS do, with
+their own messages (#25)."
   (let ((ctx (make-mctx)))
     (note-fields ctx fields)
+    (when redefine (setf (mctx-defined ctx) nil))
     ctx))
 
 (defun parse-module-fields (c ctx)
@@ -1568,7 +1570,7 @@ MODULE is not modified."
            (values (parse-module-items items) :module nil))
           ((field-group-p first)
            (multiple-value-bind (fields refs uses wide)
-               (parse-module-fields c (ctx-for-fields old-fields))
+               (parse-module-fields c (ctx-for-fields old-fields redefine))
              (let ((replaces (and redefine (redefinitions old-fields fields))))
                ;; NEW takes OLD's place, so names and inline-export targets
                ;; both resolve to OLD's index; the rest are appended.

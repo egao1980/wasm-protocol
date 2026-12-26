@@ -13,22 +13,26 @@
 ;;; interning is linear in the group's size (#41).
 
 (defstruct (canonical-type (:constructor %make-canonical-type
-                               (id kind final supertype
-                                &aux (depth (if supertype
-                                                (1+ (canonical-type-depth supertype))
-                                                0))))
+                                         (id kind final supertype group uses
+                                             &aux (depth (if supertype
+                                                             (1+ (canonical-type-depth supertype))
+                                                             0))))
                            (:copier nil)
                            (:predicate nil))
   "An interned defined type: EQ-comparable, never modified once published.
 KIND :func, :struct or :array; FINAL true for a final type; SUPERTYPE the
 declared supertype (a canonical-type) or NIL; DEPTH the length of the supertype
-chain. DISPLAY: the chain from the root down to the type itself."
+chain. DISPLAY: the chain from the root down to the type itself. GROUP (the
+members vector) and USES (the types outside the group its key names) keep
+alive what the type's own identity depends on."
   (id 0 :type fixnum :read-only t)
   (kind :func :type (member :func :struct :array) :read-only t)
   (final t :read-only t)
   (supertype nil :read-only t)
   (depth 0 :type fixnum :read-only t)
-  (display #() :type simple-vector))
+  (display #() :type simple-vector)
+  (group #() :type simple-vector :read-only t)
+  (uses '() :type list :read-only t))
 
 (defmethod print-object ((type canonical-type) stream)
   (print-unreadable-object (type stream :type t)
@@ -38,8 +42,10 @@ chain. DISPLAY: the chain from the root down to the type itself."
 (defvar *identity-lock* (concurrency-protocol:make-lock :name "wasm-protocol type identities")
   "Held around lookups and inserts of *IDENTITY-GROUPS* only.")
 
-(defvar *identity-groups* (make-hash-table :test 'eql)
-  "KEY-HASH of a group key -> list of (group key . members vector). Only grows.")
+(defvar *identity-groups*
+  (concurrency-protocol:make-weak-hash-table :test 'equal :weakness :value)
+  "(KEY-HASH . group key) -> members vector, while a member is referenced (#46).
+The hash comes first: SXHASH need not look deep into a list.")
 
 (defvar *identity-count* 0
   "The id of the last canonical-type made.")
@@ -80,13 +86,15 @@ or throws UNKNOWN-TYPE."
       (t (throw 'unknown-type nil)))))
 
 (defun group-key (types start size ids)
-  "Values: the key of the rec group of SIZE types from START in TYPES, and each
-member's supertype (a member position, a canonical-type or NIL). NIL when a
-reference names no type: out of range, forward out of the group, a supertype not
-before its type, or an earlier type with no identity. IDS: the identities of the
-types before START; NIL checks the references only."
+  "Values: the key of the rec group of SIZE types from START in TYPES, each
+member's supertype (a member position, a canonical-type or NIL), and the
+canonical-types the key names. NIL when a reference names no type: out of range,
+forward out of the group, a supertype not before its type, or an earlier type
+with no identity. IDS: the identities of the types before START; NIL checks the
+references only."
   (let ((end (+ start size))
-        (supers '()))
+        (supers '())
+        (uses '()))
     (labels ((ref (idx bound)
                (let ((m (idx-value idx)))
                  (cond ((not (integerp m)) (throw 'unknown-type nil))
@@ -94,9 +102,9 @@ types before START; NIL checks the references only."
                        ((not (< -1 m start)) (throw 'unknown-type nil))
                        ((null ids) (list :index m))
                        (t (let ((id (svref ids m)))
-                            (if id
-                                (list :id (canonical-type-id id))
-                                (throw 'unknown-type nil))))))))
+                            (unless id (throw 'unknown-type nil))
+                            (push id uses)
+                            (list :id (canonical-type-id id))))))))
       (catch 'unknown-type
         (values
          (loop for n from start below end
@@ -113,31 +121,32 @@ types before START; NIL checks the references only."
                            (list (and (type-def-final def) t)
                                  super-refs
                                  (comp-key (type-def-type def) (lambda (idx) (ref idx end)))))))
-         (nreverse supers))))))
+         (nreverse supers)
+         uses)))))
 
-(defun intern-group (key supers)
-  "The members vector of the group of KEY, made with SUPERS on first sight."
-  (let ((hash (key-hash key)))
+(defun intern-group (key supers uses)
+  "The members vector of the group of KEY, made with SUPERS and USES (the
+canonical-types KEY names by id) on first sight."
+  (let ((table-key (cons (key-hash key) key)))
     (concurrency-protocol:with-lock (*identity-lock*)
-      (let ((entry (assoc key (gethash hash *identity-groups*) :test #'equal)))
-        (if entry
-            (cdr entry)
-            (let ((members (make-array (length key))))
-              (loop for member in key
-                    for super in supers
-                    for i from 0
-                    do (let* ((supertype (if (integerp super) (svref members super) super))
-                              (type (%make-canonical-type (incf *identity-count*)
-                                                          (first (third member))
-                                                          (first member)
-                                                          supertype)))
-                         (setf (canonical-type-display type)
-                               (concatenate 'simple-vector
-                                            (if supertype (canonical-type-display supertype) #())
-                                            (vector type))
-                               (svref members i) type)))
-              (push (cons key members) (gethash hash *identity-groups*))
-              members))))))
+      (or (gethash table-key *identity-groups*)
+          (let ((members (make-array (length key))))
+            (loop for member in key
+                  for super in supers
+                  for i from 0
+                  do (let* ((supertype (if (integerp super) (svref members super) super))
+                            (type (%make-canonical-type (incf *identity-count*)
+                                                        (first (third member))
+                                                        (first member)
+                                                        supertype
+                                                        members
+                                                        uses)))
+                       (setf (canonical-type-display type)
+                             (concatenate 'simple-vector
+                                          (if supertype (canonical-type-display supertype) #())
+                                          (vector type))
+                             (svref members i) type)))
+            (setf (gethash table-key *identity-groups*) members))))))
 
 (defun map-groups (function types)
   "Call FUNCTION with the start and size of each rec group of TYPES, in order."
@@ -152,9 +161,9 @@ types before START; NIL checks the references only."
 reference that names no type (nothing of that group is interned)."
   (let ((ids (make-array (length types) :initial-element nil)))
     (map-groups (lambda (start size)
-                  (multiple-value-bind (key supers) (group-key types start size ids)
+                  (multiple-value-bind (key supers uses) (group-key types start size ids)
                     (when key
-                      (replace ids (intern-group key supers) :start1 start))))
+                      (replace ids (intern-group key supers uses) :start1 start))))
                 types)
     ids))
 
@@ -176,17 +185,19 @@ type). Type indices in it name types of CONTEXT (a wasm-module or a vector of
 type-defs); one with no such type signals WASM-VALIDATION-ERROR \"unknown type\"."
   (check-type func-type func-type)
   (let* ((ids nil)
+         (uses '())
          (key (catch 'unknown-type
                 (list (list t '()
                             (comp-key func-type
                                       (lambda (idx)
                                         (let ((ids (or ids (setf ids (module-type-identities context))))
                                               (m (idx-value idx)))
-                                          (if (and (integerp m) (< -1 m (length ids)))
-                                              (list :id (canonical-type-id (svref ids m)))
-                                              (throw 'unknown-type nil))))))))))
+                                          (unless (and (integerp m) (< -1 m (length ids)))
+                                            (throw 'unknown-type nil))
+                                          (push (svref ids m) uses)
+                                          (list :id (canonical-type-id (svref ids m)))))))))))
     (if key
-        (svref (intern-group key '(nil)) 0)
+        (svref (intern-group key '(nil) uses) 0)
         (unknown-type))))
 
 (declaim (inline canonical-subtype-p))

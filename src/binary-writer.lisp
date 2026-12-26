@@ -416,19 +416,6 @@ size) or an implicit (params . results)."
 
 ;;; The name section
 
-(defun binary-func-space (fields)
-  "Imported function descriptions, then defined functions."
-  (append (loop for f in fields
-                when (and (typep f 'wasm-import) (eq (import-kind f) :func))
-                  collect (import-desc f))
-          (remove-if-not (lambda (f) (typep f 'func)) fields)))
-
-(defun kind-space (fields kind class)
-  (append (loop for f in fields
-                when (and (typep f 'wasm-import) (eq (import-kind f) kind))
-                  collect (import-desc f))
-          (remove-if-not (lambda (f) (typep f class)) fields)))
-
 (defun labelled-instructions (instrs)
   "Block, loop and if instructions of INSTRS in preorder."
   (let ((out '()))
@@ -442,17 +429,18 @@ size) or an implicit (params . results)."
     (nreverse out)))
 
 (defun name-map (nodes name-of)
-  "((index . name) ...) of NODES with a non-NIL name."
-  (loop for node in nodes
-        for i from 0
-        for name = (funcall name-of node)
-        when name collect (cons i name)))
+  "((index . name) ...) of the sequence NODES with a non-NIL name."
+  (indirect-map nodes name-of))
 
 (defun indirect-map (nodes inner)
-  (loop for node in nodes
-        for i from 0
-        for map = (funcall inner node)
-        when map collect (cons i map)))
+  "((index . value) ...) of the sequence NODES with a non-NIL value of INNER."
+  (let ((i -1) (map '()))
+    (map nil (lambda (node)
+               (incf i)
+               (let ((value (funcall inner node)))
+                 (when value (push (cons i value) map))))
+         nodes)
+    (nreverse map)))
 
 (defun out-name-map (sink map node)
   (out-vec sink map (lambda (entry)
@@ -467,8 +455,7 @@ size) or an implicit (params . results)."
 (defun name-section-content (module)
   "The name section content of MODULE, or NIL when nothing has a name."
   (let* ((fields (module-fields module))
-         (funcs (binary-func-space fields))
-         (defined (remove-if-not (lambda (f) (typep f 'func)) fields))
+         (funcs (index-space fields :func))
          (types (type-defs-of fields))
          (sink (make-sink))
          (any nil))
@@ -495,26 +482,23 @@ size) or an implicit (params . results)."
                  t)))
       (sub 1 (direct funcs #'func-name))
       (sub 2 (indirect (indirect-map funcs #'local-names)))
-      (sub 3 (indirect (loop for f in funcs
-                             for i from 0
-                             for map = (and (typep f 'func) (member f defined)
-                                            (name-map (labelled-instructions (func-body f))
-                                                      #'instruction-label))
-                             when map collect (cons i map))))
+      (sub 3 (indirect (indirect-map funcs (lambda (f) ; an import's body is empty
+                                             (name-map (labelled-instructions (func-body f))
+                                                       #'instruction-label)))))
       (sub 4 (direct types #'type-def-name))
-      (sub 5 (direct (kind-space fields :table 'table) #'table-name))
-      (sub 6 (direct (kind-space fields :memory 'memory) #'memory-name))
-      (sub 7 (direct (kind-space fields :global 'global) #'global-name))
-      (sub 8 (direct (remove-if-not (lambda (f) (typep f 'element-segment)) fields)
+      (sub 5 (direct (index-space fields :table) #'table-name))
+      (sub 6 (direct (index-space fields :memory) #'memory-name))
+      (sub 7 (direct (index-space fields :global) #'global-name))
+      (sub 8 (direct (index-space fields :elem)
                      #'elem-name))
-      (sub 9 (direct (remove-if-not (lambda (f) (typep f 'data-segment)) fields)
+      (sub 9 (direct (index-space fields :data)
                      #'data-name))
       (sub 10 (indirect (indirect-map types (lambda (td)
                                               (let ((comp (type-def-type td)))
                                                 (and (typep comp 'struct-type)
                                                      (name-map (struct-type-fields comp)
                                                                #'field-type-name)))))))
-      (sub 11 (direct (kind-space fields :tag 'tag) #'tag-name))
+      (sub 11 (direct (index-space fields :tag) #'tag-name))
       (sub 12 (indirect (indirect-map types (lambda (td)
                                               (let ((sig (type-def-type td)))
                                                 (and (typep sig 'func-type)

@@ -210,7 +210,8 @@
 
 (defstruct tframe function locals (stack '()))
 
-(defmethod call-function ((f test-func) args &key fuel max-depth)
+(defmethod call-function ((f test-func) args &key fuel max-depth on-start)
+  (declare (ignore on-start))           ; no wasm-calls
   (if *depth*
       (run-function f args)
       (let* ((engine (instance-engine (tf-instance f)))

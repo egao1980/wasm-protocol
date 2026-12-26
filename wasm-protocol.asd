@@ -1,10 +1,10 @@
 (defsystem "wasm-protocol"
-  :version "0.21.0"
+  :version "0.22.0"
   :description "WebAssembly modules as Lisp data for cl-stack: module model, WAT text with comments, binary format, validator, engine protocol"
   :author "Nikolai Matiushev"
   :license "MIT"
-  :depends-on ((:version "encoding-protocol" "0.16.0")
-               (:version "concurrency-protocol" "0.2.0"))
+  :depends-on ((:version "encoding-protocol" "0.17.0")
+               (:version "concurrency-protocol" "0.3.0"))
   :pathname "src"
   :serial t
   :components ((:file "package")

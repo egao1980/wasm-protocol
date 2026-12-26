@@ -131,3 +131,36 @@
     (ok (equal '(:i32.const :i32.const :ref.null :struct.new :struct.new)
                (mapcar #'instruction-op (read-wat-input text :module (instance-module i))))
         "and reads back")))
+
+(defun merged-with-global (instance insns global-text)
+  "INSTANCE's module plus the global of GLOBAL-TEXT, its init made INSNS."
+  (let* ((module (instance-module instance))
+         (global (first (read-wat-input global-text :module module))))
+    (make-instance 'wasm-module
+                   :fields (append (module-fields module)
+                                   (list (make-instance 'global
+                                                        :mutable t
+                                                        :val-type (global-val-type global)
+                                                        :init insns))))))
+
+(deftest value-constant-deep-and-wide
+  ;; no control stack per nested object, no argument per element (#70)
+  (let* ((i (inst *gc-module*))
+         (depth 100000)
+         (width 1000000)
+         (chain :null))
+    (dotimes (v depth) (setf chain (make-box (gc-def i 1) (vector v chain))))
+    (let ((insns (value-constant chain (ref-to i 1) i)))
+      (ok (= (+ depth 1 depth) (length insns)) "a list of 100,000 structs")
+      (ok (equal (list (1- depth) (- depth 2))
+                 (mapcar (lambda (insn) (first (instruction-args insn))) (subseq insns 0 2)))
+          "outermost value first")
+      (ok (validate-module
+           (read-wasm (write-wasm (merged-with-global i insns "(global (mut (ref null $node)) (ref.null $node))"))))
+          "reads back and validates"))
+    (let ((insns (value-constant (make-row (gc-def i 2) (make-array width :initial-element 7))
+                                 (ref-to i 2) i)))
+      (ok (= (1+ width) (length insns)) "an array of 1,000,000 bytes")
+      (ok (validate-module
+           (read-wasm (write-wasm (merged-with-global i insns "(global (mut (ref null $bytes)) (ref.null $bytes))"))))
+          "reads back and validates"))))

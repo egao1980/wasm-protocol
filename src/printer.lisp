@@ -442,15 +442,8 @@ supertypes, else (sub final? idx* comptype)."
 (defmethod print-field ((node instruction))
   (print-instrs (list node)))
 
-(defun func-space (module)
-  (coerce (loop for field in (module-fields module)
-                when (typep field 'func) collect field
-                when (and (typep field 'wasm-import) (eq (import-kind field) :func))
-                  collect (import-desc field))
-          'simple-vector))
-
 (defun print-module (module)
-  (let ((*funcs* (func-space module))
+  (let ((*funcs* (module-index-space module :func))
         (*types* (coerce (module-types module) 'simple-vector)))
     (emit-node module (format nil "module~A" (name-part (module-name module)))
                (when (module-fields module)
@@ -467,7 +460,7 @@ STREAM is NIL, else OBJECT. Anything else signals a TYPE-ERROR."
   (check-type style (member :folded :flat))
   (flet ((emit (out)
            (let ((*out* out) (*indent* 0) (*style* style)
-                 (*funcs* (if module (func-space module) *funcs*))
+                 (*funcs* (if module (module-index-space module :func) *funcs*))
                  (*types* (if module (coerce (module-types module) 'simple-vector) *types*)))
              (etypecase object
                (wasm-module (print-module object))

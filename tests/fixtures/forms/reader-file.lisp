@@ -1,6 +1,5 @@
 ;;; Fixture for tests/wat-reader.lisp: Lisp source that opts in to #w, compiled
-;;; and loaded by the test. Not a .lisp file: source tools without the WAT
-;;; readtable cannot read it.
+;;; and loaded by the test.
 
 (in-package #:wasm-protocol/tests)
 
