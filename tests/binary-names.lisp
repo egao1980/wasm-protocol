@@ -68,6 +68,32 @@
                          (func-body (first (module-funcs form))))
       (ok (equal '("b" nil) (nreverse brs)) "a label idx gets its block's name; the function body has none"))))
 
+(deftest repeated-names-become-unique
+  ;; the model takes repeated names; text does not
+  (let* ((mod (m "(module (func $a (param $p i32) (local $q i32) (call $b)) (func $b) (func $c) (func $d))")))
+    (loop for func in (module-funcs mod)
+          for name in '("f" "f" "f.1" "f")
+          do (setf (slot-value func 'wasm-protocol::name) name))
+    (setf (car (first (func-locals (first (module-funcs mod))))) "p")
+    (dolist (compact '(nil t))
+      (let* ((read (read-wasm (write-wasm mod) :compact compact))
+             (caller (first (module-funcs read))))
+        (ok (equal '("f" "f.2" "f.1" "f.3") (mapcar #'func-name (module-funcs read))))
+        (ok (equal "p.1" (car (first (func-locals caller)))) "params and locals share a space")
+        (ok (equal "f.2" (idx-name (first (instruction-args (first (func-body caller)))))) "references follow")
+        (ok (wasm-equal (read-wasm (write-wasm (read-wat (write-wat read)))) (read-wasm (write-wasm mod)))
+            "the text reads back")))))
+
+(deftest shadowed-labels-stay-numbers
+  (let* ((mod (saved (m "(module (func (block $l (block $l (br 1) (br 0)))))")))
+         (brs '()))
+    (walk-instructions (lambda (insn)
+                         (when (eq :br (instruction-op insn))
+                           (push (idx-name (first (instruction-args insn))) brs)))
+                       (func-body (first (module-funcs mod))))
+    (ok (equal '(nil "l") (nreverse brs)) "br $l would go to the inner block")
+    (ok (wasm-equal mod (saved (read-wat (write-wat mod)))) "printed and read, the branches go where they went")))
+
 (deftest names-nil
   (let* ((source (names-module))
          (octets (write-wasm source :names nil))
