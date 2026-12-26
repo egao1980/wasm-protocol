@@ -128,11 +128,9 @@ malformed when their memory turns out to be an i32 memory.")
 
 (defun octets-string (octets where)
   "OCTETS decoded as strict UTF-8; malformed input is a WAT-SYNTAX-ERROR at WHERE."
-  (if (every (lambda (b) (< b 128)) octets)
-      (map 'string #'code-char octets)
-      (handler-case (encoding-protocol:decode-utf-8-strict octets)
-        (encoding-protocol:encoding-decode-error ()
-          (syntax-error-at where "malformed UTF-8 encoding")))))
+  (handler-case (encoding-protocol:decode-utf-8-strict octets)
+    (encoding-protocol:encoding-decode-error ()
+      (syntax-error-at where "malformed UTF-8 encoding"))))
 
 (defun string-bytes (tok)
   "The octets of string token TOK, escapes decoded."

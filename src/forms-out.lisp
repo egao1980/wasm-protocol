@@ -27,10 +27,8 @@ escapes do not decode stays exact as (:token \"...\")."
                   (wat-syntax-error () nil))))
     (if (null octets)
         (list :token (concatenate 'string "\"" (tok-text tok) "\""))
-        (let ((string (if (every (lambda (b) (< b 128)) octets)
-                          (map 'string #'code-char octets)
-                          (handler-case (encoding-protocol:decode-utf-8-strict octets)
-                            (encoding-protocol:encoding-decode-error () nil)))))
+        (let ((string (handler-case (encoding-protocol:decode-utf-8-strict octets)
+                        (encoding-protocol:encoding-decode-error () nil))))
           (if (and string
                    (notany (lambda (ch)
                              (let ((code (char-code ch)))

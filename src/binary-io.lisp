@@ -121,14 +121,13 @@ flag (the shared bit 0x02 among them) is malformed.")
     (subseq (bin-cur-octets cur) pos (+ pos n))))
 
 (defun in-name (cur)
-  "A name: u32 length, then strict UTF-8."
-  (let* ((start (bin-cur-pos cur))
-         (octets (in-octets cur (in-u32 cur))))
-    (if (every (lambda (b) (< b 128)) octets)
-        (map 'string #'code-char octets)
-        (handler-case (encoding-protocol:decode-utf-8-strict octets)
-          (encoding-protocol:encoding-decode-error ()
-            (binary-error cur start "malformed UTF-8 encoding"))))))
+  "A name: u32 length, then strict UTF-8. An error is at the first bad octet."
+  (let* ((length (in-u32 cur))
+         (start (bin-cur-pos cur)))
+    (handler-case (encoding-protocol:decode-utf-8-strict (in-octets cur length))
+      (encoding-protocol:encoding-decode-error (c)
+        (binary-error cur (+ start (or (encoding-protocol:encoding-decode-error-position c) 0))
+                      "malformed UTF-8 encoding")))))
 
 ;;; Byte tables (data keyed by byte: 3.0 adds entries).
 
