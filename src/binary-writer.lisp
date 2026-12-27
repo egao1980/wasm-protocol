@@ -191,12 +191,10 @@ size) or an implicit (params . results)."
 
 ;;; Instructions
 
-(defun out-opcode (sink insn)
-  (let ((code (gethash (insn-op insn) *opcode-by-op*)))
-    (unless code
-      (encode-error insn "~(~A~) has no binary encoding" (insn-op insn)))
-    (out-byte sink (car code))
-    (when (cdr code) (out-u sink (cdr code)))))
+(defun out-opcode (sink info)
+  (destructuring-bind (byte . sub) (op-info-opcode info)
+    (out-byte sink byte)
+    (when sub (out-u sink sub))))
 
 (defun int-arg (insn bits)
   (let ((value (first (insn-args insn))))
@@ -257,10 +255,10 @@ size) or an implicit (params . results)."
          (unless (typep type 'ref-type)
            (encode-error insn "~(~A~) argument ~S is not a reference type" op type))
          (out-byte sink #xFB)
-         (out-u sink (+ (cdr (gethash op *opcode-by-op*)) (if (ref-type-nullable type) 1 0)))
+         (out-u sink (+ (cdr (op-info-opcode info)) (if (ref-type-nullable type) 1 0)))
          (out-heap-type sink (ref-type-heap-type type) insn)))
       (t
-       (out-opcode sink insn)
+       (out-opcode sink info)
        (ecase (op-info-imm info)
          (:none)
          ((:block :loop :if)
