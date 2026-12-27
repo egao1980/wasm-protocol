@@ -304,3 +304,63 @@ encodings. Compared as models only; see normalised.wat and the brief.")
         (ok (typep copy 'compact-arm))
         (ok (equalp tags (compact-arm-tags copy)))
         (ok (eq :i32.load (code-values (nth-value 4 (code-values copy 1)) 1)))))))
+
+;;; Code a backend keeps in its own form.
+
+(defclass foreign-code ()
+  ((instructions :initarg :instructions :reader foreign-instructions)))
+
+(defun foreign (instructions)
+  (and instructions (make-instance 'foreign-code :instructions instructions)))
+
+(defmethod code-length ((code foreign-code)) (length (foreign-instructions code)))
+
+(defmethod code-values ((code foreign-code) position)
+  (multiple-value-bind (op args use body else label comments trailing else-trailing)
+      (code-values (foreign-instructions code) position)
+    (values op args use (foreign body) (foreign else) label comments trailing else-trailing)))
+
+(defclass foreign-func (func) ())
+
+(defmethod func-code ((func foreign-func)) (foreign (func-body func)))
+
+(deftest write-wasm-from-any-code
+  (let* ((text "(module $m (memory 1) (data $d `abc`)
+  (func $f (param $x i32) (result i32)
+    ;; set up
+    (memory.init $d (i32.const 0) (i32.const 0) (i32.const 3))
+    (block $out (br_if $out (local.get $x)) (; last ;))
+    (if $pick (result i32) (local.get $x)
+      (then (i32.const 17) ;; then arm
+      )
+      (else (loop $again (result i32) (i32.const 23)) ;; else arm
+      )))
+  (func $g ;; no blocks
+    nop))")
+         (bytes (write-wasm (m text)))
+         (tree (read-wasm bytes))
+         (packed (read-compact-fixture bytes))
+         (foreign (read-wasm bytes)))
+    (dolist (func (module-funcs foreign)) (change-class func 'foreign-func))
+    (loop for (names comments) in '((t t) (t nil) (nil t) (nil nil))
+          for expected = (write-wasm tree :names names :comments comments)
+          do (ok (equalp expected (write-wasm packed :names names :comments comments))
+                 (format nil "packed code, names ~A, comments ~A" names comments))
+             (ok (equalp expected (write-wasm foreign :names names :comments comments))
+                 (format nil "foreign code, names ~A, comments ~A" names comments)))
+    (ok (equalp bytes (write-wasm packed)) "names and comments are all there")
+    (ok (eq foreign (validate-module foreign)))
+    (let ((*count-binary-nodes* 0))
+      (write-wasm packed)
+      (ok (zerop *count-binary-nodes*) "the writer never expands packed code"))))
+
+(deftest encode-error-names-an-instruction
+  (let* ((mod (m "(module (func nop i32.const 1 drop))"))
+         (func (first (module-funcs mod))))
+    (reinitialize-instance (second (func-body func)) :args '(:one))
+    (change-class func 'foreign-func)
+    (let* ((c (handler-case (write-wasm mod) (wasm-encode-error (c) c)))
+           (node (and (typep c 'wasm-encode-error) (wasm-encode-error-node c))))
+      (ok (typep node 'instruction))
+      (ok (equal '(:i32.const (:one))
+                 (and node (list (instruction-op node) (instruction-args node))))))))

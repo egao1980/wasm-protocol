@@ -315,9 +315,7 @@ field and position CTX is at."
          :message message
          :field (vctx-field ctx)
          :index (field-index ctx (vctx-field ctx))
-         :instruction (if (code-place-p insn)
-                          (multiple-value-call #'expand-instruction (place-values insn))
-                          insn)
+         :instruction (ordinary-instruction insn)
          :path (current-path ctx)
          :expected expected
          :actual (remove '%bottom actual)))

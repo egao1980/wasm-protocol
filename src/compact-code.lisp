@@ -226,6 +226,29 @@ for empty code and reuse existing compact arms, including nested arms."
 (defun insn-else (insn)
   (if (code-place-p insn) (nth-value 4 (place-values insn)) (instruction-else insn)))
 
+(defun insn-label (insn)
+  (if (code-place-p insn) (nth-value 5 (place-values insn)) (instruction-label insn)))
+
+(defun insn-comments (insn)
+  "Values: the comments, trailing and else trailing comments of INSN. Decodes no
+arguments: the writer asks for every instruction."
+  (if (code-place-p insn)
+      (let ((code (code-place-code insn)) (position (code-place-position insn)))
+        (if (compact-arm-p code)
+            (let ((extra (nth-value 3 (compact-position code position))))
+              (when extra
+                (values (compact-extra-comments extra) (compact-extra-trailing extra)
+                        (compact-extra-else-trailing extra))))
+            (values-list (nthcdr 6 (multiple-value-list (code-values code position))))))
+      (values (node-comments insn) (node-trailing-comments insn)
+              (instruction-else-trailing-comments insn))))
+
+(defun ordinary-instruction (insn)
+  "INSN, or a fresh instruction for a place: a place never leaves its walk."
+  (if (code-place-p insn)
+      (multiple-value-call #'expand-instruction (place-values insn))
+      insn))
+
 (defun walk-immediates (function code &key recursive)
   "Call FUNCTION on op, first two immediates (unnamed singleton indices
 as integers for compact code) and the instruction: an ordinary one, or for other
