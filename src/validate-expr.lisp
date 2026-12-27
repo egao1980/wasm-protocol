@@ -198,13 +198,13 @@ set local indices at entry (restored when the frame ends)."
 (defstruct (vctx (:constructor %make-vctx))
   "The validation context. SPACES: index space keyword -> vector of declaration
 nodes, imports first. IMPORTED: index space keyword -> number of imports. USES:
-type use -> its type index. REFS: declared function references. GLOBAL-LIMIT:
-number of globals visible, NIL for all. CONST: checking a constant expression.
-The rest is the state of the expression being checked; INITS: indices of the
-non-defaultable locals set so far, PARAM-COUNT: the locals that are params
-(always set)."
-  module fields spaces imported uses refs exports global-limit const field
-  locals return stack (depth 0) frames params inferring (inits '()) (param-count 0))
+type use -> its type index. TYPE-PLACES: see TYPE-PLACES. REFS: declared function
+references. EXPORT-NAMES: see EXPORT-NAMES. GLOBAL-LIMIT: number of globals
+visible, NIL for all. CONST: checking a constant expression. The rest is the
+state of the expression being checked; INITS: indices of the non-defaultable
+locals set so far, PARAM-COUNT: the locals that are params (always set)."
+  module fields spaces imported uses type-places refs exports export-names global-limit const
+  field locals return stack (depth 0) frames params inferring (inits '()) (param-count 0))
 
 (defun ctx-space (ctx kind)
   (or (gethash kind (vctx-spaces ctx)) #()))
@@ -265,16 +265,26 @@ the context. Second value: type use -> its index in that space."
                'simple-vector)
        uses))))
 
+(defun export-names (exports)
+  "Table: name -> (first . shared), the first of EXPORTS with that name and whether
+another one has it too."
+  (let ((names (make-hash-table :test 'equal)))
+    (dolist (export exports names)
+      (let ((entry (gethash (export-name export) names)))
+        (cond ((null entry) (setf (gethash (export-name export) names) (cons export nil)))
+              ((not (eq export (car entry))) (setf (cdr entry) t)))))))
+
 (defun make-context (fields module)
   "A context for FIELDS (in index order); MODULE is passed to type matching."
   (multiple-value-bind (spaces imported) (build-spaces fields)
     (multiple-value-bind (types uses) (type-space fields)
       (setf (gethash :type spaces) types)
-      (%make-vctx :module module :fields fields :spaces spaces :imported imported
-                  :uses uses
-                  :refs (declared-refs fields)
-                  :exports (coerce (remove-if-not (lambda (f) (typep f 'wasm-export)) fields)
-                                   'simple-vector)))))
+      (let ((exports (remove-if-not (lambda (f) (typep f 'wasm-export)) fields)))
+        (%make-vctx :module module :fields fields :spaces spaces :imported imported
+                    :uses uses :type-places (type-places types)
+                    :refs (declared-refs fields)
+                    :exports (coerce exports 'simple-vector)
+                    :export-names (export-names exports))))))
 
 ;;; Conditions
 
@@ -305,14 +315,7 @@ field and position CTX is at."
          :message message
          :field (vctx-field ctx)
          :index (field-index ctx (vctx-field ctx))
-         :instruction (typecase insn
-                        (compact-location
-                         (multiple-value-call #'expand-instruction
-                                              (code-values (compact-location-code insn)
-                                                           (compact-location-position insn))))
-                        (code-cursor
-                         (multiple-value-call #'expand-instruction (instruction-values insn)))
-                        (t insn))
+         :instruction (ordinary-instruction insn)
          :path (current-path ctx)
          :expected expected
          :actual (remove '%bottom actual)))
@@ -470,9 +473,16 @@ sequence, a missing operand of a known type becomes a param."
 variables, references, calls, tables, select. Fixed signatures are rows in the
 op table (ops.lisp).")
 
-(defun set-checker (ops function)
-  (dolist (op (if (listp ops) ops (list ops)))
-    (setf (gethash op *instruction-checkers*) function)))
+(defmacro define-checker (ops (ctx insn) &body body)
+  "Type instruction OPS, one op or a list of them, with BODY. The function is
+named after the first op (:table.get -> TABLE.GET-RULE), so that it shows in
+backtraces and can be traced."
+  (let* ((ops (if (listp ops) ops (list ops)))
+         (name (intern (format nil "~A-RULE" (first ops)) :wasm-protocol)))
+    `(progn
+       (defun ,name (,ctx ,insn) ,@body)
+       (dolist (op ',ops)
+         (setf (gethash op *instruction-checkers*) #',name)))))
 
 (defun copy-length-type (dst src)
   "The length type of a copy between address types DST and SRC: i64 only when
@@ -599,78 +609,70 @@ source memory."
 
 (defun i32-type () (designator-type :i32))
 
-(set-checker :unreachable (lambda (ctx insn) (declare (ignore insn)) (set-unreachable ctx)))
+(define-checker :unreachable (ctx insn)
+  (declare (ignore insn))
+  (set-unreachable ctx))
 
-(set-checker '(:block :loop)
-             (lambda (ctx insn)
-               (let ((sig (type-use-sig ctx (instruction-block-type insn) insn))
-                     (prefix (here ctx)))
-                 (pop-operands ctx (car sig) insn)
-                 (check-block ctx (instruction-op insn) sig (instruction-body insn) prefix)
-                 (push-types ctx (cdr sig)))))
+(define-checker (:block :loop) (ctx insn)
+  (let ((sig (type-use-sig ctx (insn-block-type insn) insn))
+        (prefix (here ctx)))
+    (pop-operands ctx (car sig) insn)
+    (check-block ctx (insn-op insn) sig (insn-body insn) prefix)
+    (push-types ctx (cdr sig))))
 
-(set-checker :if
-             (lambda (ctx insn)
-               (let ((sig (type-use-sig ctx (instruction-block-type insn) insn))
-                     (prefix (here ctx)))
-                 (pop-operands ctx (append (car sig) (list (i32-type))) insn)
-                 (check-block ctx :if sig (instruction-body insn) prefix)
-                 (check-block ctx :else sig (instruction-else insn) (append prefix '(:else)))
-                 (push-types ctx (cdr sig)))))
+(define-checker :if (ctx insn)
+  (let ((sig (type-use-sig ctx (insn-block-type insn) insn))
+        (prefix (here ctx)))
+    (pop-operands ctx (append (car sig) (list (i32-type))) insn)
+    (check-block ctx :if sig (insn-body insn) prefix)
+    (check-block ctx :else sig (insn-else insn) (append prefix '(:else)))
+    (push-types ctx (cdr sig))))
 
-(set-checker :br
-             (lambda (ctx insn)
-               (pop-operands ctx (label-types ctx (first (instruction-args insn)) insn) insn)
-               (set-unreachable ctx)))
+(define-checker :br (ctx insn)
+  (pop-operands ctx (label-types ctx (first (insn-args insn)) insn) insn)
+  (set-unreachable ctx))
 
-(set-checker :br_if
-             (lambda (ctx insn)
-               (let ((types (label-types ctx (first (instruction-args insn)) insn)))
-                 (pop-operands ctx (append types (list (i32-type))) insn)
-                 (push-types ctx types))))
+(define-checker :br_if (ctx insn)
+  (let ((types (label-types ctx (first (insn-args insn)) insn)))
+    (pop-operands ctx (append types (list (i32-type))) insn)
+    (push-types ctx types)))
 
-(set-checker :br_table
-             (lambda (ctx insn)
-               (let* ((labels (instruction-args insn))
-                      (default (label-types ctx (car (last labels)) insn))
-                      (others (mapcar (lambda (label) (label-types ctx label insn))
-                                      (butlast labels))))
-                 (pop-operands ctx (list (i32-type)) insn)
-                 (dolist (types others)
-                   (unless (= (length types) (length default))
-                     (invalid ctx "type mismatch" insn :expected default :actual types))
-                   (push-types ctx (pop-operands ctx types insn)))
-                 (pop-operands ctx default insn)
-                 (set-unreachable ctx))))
+(define-checker :br_table (ctx insn)
+  (let* ((labels (insn-args insn))
+         (default (label-types ctx (car (last labels)) insn))
+         (others (mapcar (lambda (label) (label-types ctx label insn))
+                         (butlast labels))))
+    (pop-operands ctx (list (i32-type)) insn)
+    (dolist (types others)
+      (unless (= (length types) (length default))
+        (invalid ctx "type mismatch" insn :expected default :actual types))
+      (push-types ctx (pop-operands ctx types insn)))
+    (pop-operands ctx default insn)
+    (set-unreachable ctx)))
 
-(set-checker :return
-             (lambda (ctx insn)
-               (let ((results (vctx-return ctx)))
-                 (when (eq results :unknown)
-                   (invalid ctx "unknown result type" insn))
-                 (pop-operands ctx results insn)
-                 (set-unreachable ctx))))
+(define-checker :return (ctx insn)
+  (let ((results (vctx-return ctx)))
+    (when (eq results :unknown)
+      (invalid ctx "unknown result type" insn))
+    (pop-operands ctx results insn)
+    (set-unreachable ctx)))
 
-(set-checker :call
-             (lambda (ctx insn)
-               (let ((sig (func-sig ctx (ctx-ref ctx :func (first (instruction-args insn)) insn)
-                                    insn)))
-                 (pop-operands ctx (car sig) insn)
-                 (push-types ctx (cdr sig)))))
+(define-checker :call (ctx insn)
+  (let ((sig (func-sig ctx (ctx-ref ctx :func (first (insn-args insn)) insn) insn)))
+    (pop-operands ctx (car sig) insn)
+    (push-types ctx (cdr sig))))
 
-(set-checker :call_indirect
-             (lambda (ctx insn)
-               (destructuring-bind (table-idx use) (instruction-args insn)
-                 (let* ((table (ctx-ref ctx :table table-idx insn))
-                        (sig (type-use-sig ctx use insn)))
-                   (unless (val-type-matches-p (table-ref-type table) (designator-type :funcref)
-                                               (ctx-types ctx))
-                     (invalid ctx "type mismatch" insn
-                              :expected (list (designator-type :funcref))
-                              :actual (list (table-ref-type table))))
-                   (pop-operands ctx (append (car sig) (list (address-type (table-limits table))))
-                                 insn)
-                   (push-types ctx (cdr sig))))))
+(define-checker :call_indirect (ctx insn)
+  (destructuring-bind (table-idx use) (insn-args insn)
+    (let* ((table (ctx-ref ctx :table table-idx insn))
+           (sig (type-use-sig ctx use insn)))
+      (unless (val-type-matches-p (table-ref-type table) (designator-type :funcref)
+                                  (ctx-types ctx))
+        (invalid ctx "type mismatch" insn
+                 :expected (list (designator-type :funcref))
+                 :actual (list (table-ref-type table))))
+      (pop-operands ctx (append (car sig) (list (address-type (table-limits table)))) insn)
+      (push-types ctx (cdr sig)))))
 
 (defun check-tail-call (ctx insn sig)
   "A tail call of signature SIG ((params) . (results)): the callee's results
@@ -683,33 +685,28 @@ match the function's, its params are popped, the rest is unreachable."
     (pop-operands ctx (car sig) insn)
     (set-unreachable ctx)))
 
-(set-checker :return_call
-             (lambda (ctx insn)
-               (check-tail-call ctx insn
-                                (func-sig ctx (ctx-ref ctx :func (first (instruction-args insn)) insn)
-                                          insn))))
+(define-checker :return_call (ctx insn)
+  (check-tail-call ctx insn
+                   (func-sig ctx (ctx-ref ctx :func (first (insn-args insn)) insn) insn)))
 
-(set-checker :return_call_indirect
-             (lambda (ctx insn)
-               (destructuring-bind (table-idx use) (instruction-args insn)
-                 (let* ((table (ctx-ref ctx :table table-idx insn))
-                        (sig (type-use-sig ctx use insn)))
-                   (unless (val-type-matches-p (table-ref-type table) (designator-type :funcref)
-                                               (ctx-types ctx))
-                     (invalid ctx "type mismatch" insn
-                              :expected (list (designator-type :funcref))
-                              :actual (list (table-ref-type table))))
-                   (pop-operands ctx (list (address-type (table-limits table))) insn)
-                   (check-tail-call ctx insn sig)))))
+(define-checker :return_call_indirect (ctx insn)
+  (destructuring-bind (table-idx use) (insn-args insn)
+    (let* ((table (ctx-ref ctx :table table-idx insn))
+           (sig (type-use-sig ctx use insn)))
+      (unless (val-type-matches-p (table-ref-type table) (designator-type :funcref)
+                                  (ctx-types ctx))
+        (invalid ctx "type mismatch" insn
+                 :expected (list (designator-type :funcref))
+                 :actual (list (table-ref-type table))))
+      (pop-operands ctx (list (address-type (table-limits table))) insn)
+      (check-tail-call ctx insn sig))))
 
-(set-checker :ref.null
-             (lambda (ctx insn)
-               (push-types ctx (list (heap-ref-type (first (instruction-args insn)))))))
+(define-checker :ref.null (ctx insn)
+  (push-types ctx (list (heap-ref-type (first (insn-args insn))))))
 
-(set-checker :ref.is_null
-             (lambda (ctx insn)
-               (pop-operands ctx '(:ref) insn)
-               (push-types ctx (list (i32-type)))))
+(define-checker :ref.is_null (ctx insn)
+  (pop-operands ctx '(:ref) insn)
+  (push-types ctx (list (i32-type))))
 
 (defun func-type-index (ctx func insn)
   "The index in the type space of FUNC's type: its (type x), else the index the
@@ -719,41 +716,37 @@ binary writer gives its inline type use."
           ((and use (vctx-uses ctx) (gethash use (vctx-uses ctx))))
           (t (invalid ctx "unknown type" insn)))))
 
-(set-checker :ref.func
-             (lambda (ctx insn)
-               (let* ((idx (first (instruction-args insn)))
-                      (func (ctx-ref ctx :func idx insn)))
-                 (unless (gethash (idx-number idx) (vctx-refs ctx))
-                   (invalid ctx "undeclared function reference" insn))
-                 (push-types ctx (list (make-instance 'ref-type
-                                                      :nullable nil
-                                                      :heap-type (make-idx (func-type-index ctx func insn))))))))
+(define-checker :ref.func (ctx insn)
+  (let* ((idx (first (insn-args insn)))
+         (func (ctx-ref ctx :func idx insn)))
+    (unless (gethash (idx-number idx) (vctx-refs ctx))
+      (invalid ctx "undeclared function reference" insn))
+    (push-types ctx (list (make-instance 'ref-type
+                                         :nullable nil
+                                         :heap-type (make-idx (func-type-index ctx func insn)))))))
 
-(set-checker :ref.as_non_null
-             (lambda (ctx insn)
-               (let ((type (first (pop-operands ctx '(:ref) insn))))
-                 (push-types ctx (list (non-null-type type))))))
+(define-checker :ref.as_non_null (ctx insn)
+  (let ((type (first (pop-operands ctx '(:ref) insn))))
+    (push-types ctx (list (non-null-type type)))))
 
-(set-checker :br_on_null
-             (lambda (ctx insn)
-               (let* ((type (first (pop-operands ctx '(:ref) insn)))
-                      (types (label-types ctx (first (instruction-args insn)) insn)))
-                 (pop-operands ctx types insn)
-                 (push-types ctx types)
-                 (push-types ctx (list (non-null-type type))))))
+(define-checker :br_on_null (ctx insn)
+  (let* ((type (first (pop-operands ctx '(:ref) insn)))
+         (types (label-types ctx (first (insn-args insn)) insn)))
+    (pop-operands ctx types insn)
+    (push-types ctx types)
+    (push-types ctx (list (non-null-type type)))))
 
-(set-checker :br_on_non_null
-             (lambda (ctx insn)
-               (let* ((type (first (pop-operands ctx '(:ref) insn)))
-                      (types (label-types ctx (first (instruction-args insn)) insn))
-                      (last (car (last types)))
-                      (rest (butlast types)))
-                 (unless (and (typep last 'ref-type)
-                              (fits-p ctx (non-null-type type) last))
-                   (invalid ctx "type mismatch" insn :expected types
-                                                     :actual (list (non-null-type type))))
-                 (pop-operands ctx rest insn)
-                 (push-types ctx rest))))
+(define-checker :br_on_non_null (ctx insn)
+  (let* ((type (first (pop-operands ctx '(:ref) insn)))
+         (types (label-types ctx (first (insn-args insn)) insn))
+         (last (car (last types)))
+         (rest (butlast types)))
+    (unless (and (typep last 'ref-type)
+                 (fits-p ctx (non-null-type type) last))
+      (invalid ctx "type mismatch" insn :expected types
+                                        :actual (list (non-null-type type))))
+    (pop-operands ctx rest insn)
+    (push-types ctx rest)))
 
 (defun ref-type-to (ctx idx insn)
   "Values: the nullable (ref null IDX) and the function type IDX names."
@@ -763,17 +756,15 @@ binary writer gives its inline type use."
     (values (make-instance 'ref-type :nullable t :heap-type (make-idx (idx-number idx)))
             (def-sig comp))))
 
-(set-checker :call_ref
-             (lambda (ctx insn)
-               (multiple-value-bind (ref sig) (ref-type-to ctx (first (instruction-args insn)) insn)
-                 (pop-operands ctx (append (car sig) (list ref)) insn)
-                 (push-types ctx (cdr sig)))))
+(define-checker :call_ref (ctx insn)
+  (multiple-value-bind (ref sig) (ref-type-to ctx (first (insn-args insn)) insn)
+    (pop-operands ctx (append (car sig) (list ref)) insn)
+    (push-types ctx (cdr sig))))
 
-(set-checker :return_call_ref
-             (lambda (ctx insn)
-               (multiple-value-bind (ref sig) (ref-type-to ctx (first (instruction-args insn)) insn)
-                 (pop-operands ctx (list ref) insn)
-                 (check-tail-call ctx insn sig))))
+(define-checker :return_call_ref (ctx insn)
+  (multiple-value-bind (ref sig) (ref-type-to ctx (first (insn-args insn)) insn)
+    (pop-operands ctx (list ref) insn)
+    (check-tail-call ctx insn sig)))
 
 ;;; Exceptions (3.0 slice 4)
 
@@ -784,15 +775,13 @@ binary writer gives its inline type use."
   "The param types of the tag IDX names, or an \"unknown tag\" error."
   (car (type-use-sig ctx (tag-type-use (ctx-ref ctx :tag idx insn)) insn)))
 
-(set-checker :throw
-             (lambda (ctx insn)
-               (pop-operands ctx (tag-params ctx (first (instruction-args insn)) insn) insn)
-               (set-unreachable ctx)))
+(define-checker :throw (ctx insn)
+  (pop-operands ctx (tag-params ctx (first (insn-args insn)) insn) insn)
+  (set-unreachable ctx))
 
-(set-checker :throw_ref
-             (lambda (ctx insn)
-               (pop-operands ctx (list (designator-type :exnref)) insn)
-               (set-unreachable ctx)))
+(define-checker :throw_ref (ctx insn)
+  (pop-operands ctx (list (designator-type :exnref)) insn)
+  (set-unreachable ctx))
 
 (defun check-catch (ctx clause insn)
   "Catch CLAUSE of try_table INSN: the values it delivers match its label's
@@ -806,15 +795,14 @@ types. Checked in the label context outside the try_table."
     (unless (val-types-match-p provided expected (ctx-types ctx))
       (invalid ctx "type mismatch" insn :expected expected :actual provided))))
 
-(set-checker :try_table
-             (lambda (ctx insn)
-               (let ((sig (type-use-sig ctx (instruction-block-type insn) insn))
-                     (prefix (here ctx)))
-                 (dolist (clause (first (instruction-args insn)))
-                   (check-catch ctx clause insn))
-                 (pop-operands ctx (car sig) insn)
-                 (check-block ctx :block sig (instruction-body insn) prefix)
-                 (push-types ctx (cdr sig)))))
+(define-checker :try_table (ctx insn)
+  (let ((sig (type-use-sig ctx (insn-block-type insn) insn))
+        (prefix (here ctx)))
+    (dolist (clause (first (insn-args insn)))
+      (check-catch ctx clause insn))
+    (pop-operands ctx (car sig) insn)
+    (check-block ctx :block sig (insn-body insn) prefix)
+    (push-types ctx (cdr sig))))
 
 ;;; Garbage collection (3.0 slice 6)
 
@@ -870,31 +858,27 @@ storage both ways, an immutable one's covariantly."
   "The element field of array type IDX."
   (array-type-field (composite-of ctx idx 'array-type insn)))
 
-(set-checker :ref.eq
-             (lambda (ctx insn)
-               (let ((eq (abstract-ref :eq)))
-                 (pop-operands ctx (list eq eq) insn)
-                 (push-types ctx (list (i32-type))))))
+(define-checker :ref.eq (ctx insn)
+  (let ((eq (abstract-ref :eq)))
+    (pop-operands ctx (list eq eq) insn)
+    (push-types ctx (list (i32-type)))))
 
-(set-checker :ref.i31
-             (lambda (ctx insn)
-               (pop-operands ctx (list (i32-type)) insn)
-               (push-types ctx (list (abstract-ref :i31 nil)))))
+(define-checker :ref.i31 (ctx insn)
+  (pop-operands ctx (list (i32-type)) insn)
+  (push-types ctx (list (abstract-ref :i31 nil))))
 
-(set-checker '(:i31.get_s :i31.get_u)
-             (lambda (ctx insn)
-               (pop-operands ctx (list (abstract-ref :i31)) insn)
-               (push-types ctx (list (i32-type)))))
+(define-checker (:i31.get_s :i31.get_u) (ctx insn)
+  (pop-operands ctx (list (abstract-ref :i31)) insn)
+  (push-types ctx (list (i32-type))))
 
-(set-checker '(:any.convert_extern :extern.convert_any)
-             (lambda (ctx insn)
-               (multiple-value-bind (from to)
-                   (if (eq (instruction-op insn) :any.convert_extern)
-                       (values :extern :any)
-                       (values :any :extern))
-                 (let ((type (first (pop-operands ctx (list (abstract-ref from)) insn))))
-                   (push-types ctx (list (abstract-ref to (and (typep type 'ref-type)
-                                                               (ref-type-nullable type)))))))))
+(define-checker (:any.convert_extern :extern.convert_any) (ctx insn)
+  (multiple-value-bind (from to)
+      (if (eq (insn-op insn) :any.convert_extern)
+          (values :extern :any)
+          (values :any :extern))
+    (let ((type (first (pop-operands ctx (list (abstract-ref from)) insn))))
+      (push-types ctx (list (abstract-ref to (and (typep type 'ref-type)
+                                                  (ref-type-nullable type))))))))
 
 (defun cast-operand (ctx type insn)
   "The nullable top type of the hierarchy of reference TYPE: what a cast to
@@ -903,70 +887,64 @@ TYPE takes."
   (abstract-ref (or (top-heap-type (ref-type-heap-type type) (ctx-types ctx))
                     (invalid ctx "unknown type" insn))))
 
-(set-checker '(:ref.test :ref.cast)
-             (lambda (ctx insn)
-               (let ((type (first (instruction-args insn))))
-                 (pop-operands ctx (list (cast-operand ctx type insn)) insn)
-                 (push-types ctx (list (if (eq (instruction-op insn) :ref.test) (i32-type) type))))))
+(define-checker (:ref.test :ref.cast) (ctx insn)
+  (let ((type (first (insn-args insn))))
+    (pop-operands ctx (list (cast-operand ctx type insn)) insn)
+    (push-types ctx (list (if (eq (insn-op insn) :ref.test) (i32-type) type)))))
 
 (defun ref-difference (rt1 rt2)
   "RT1 minus RT2: RT1's heap type, nullable when RT1 is and RT2 is not."
   (make-instance 'ref-type :nullable (and (ref-type-nullable rt1) (not (ref-type-nullable rt2)))
                            :heap-type (ref-type-heap-type rt1)))
 
-(set-checker '(:br_on_cast :br_on_cast_fail)
-             (lambda (ctx insn)
-               (destructuring-bind (label rt1 rt2) (instruction-args insn)
-                 (check-heap-type ctx rt1 insn)
-                 (check-heap-type ctx rt2 insn)
-                 (unless (val-type-matches-p rt2 rt1 (ctx-types ctx))
-                   (invalid ctx "type mismatch" insn :expected (list rt1) :actual (list rt2)))
-                 (pop-operands ctx (list rt1) insn)
-                 (let* ((types (label-types ctx label insn))
-                        (last (car (last types)))
-                        (rest (butlast types))
-                        (cast-p (eq (instruction-op insn) :br_on_cast))
-                        (branch (if cast-p rt2 (ref-difference rt1 rt2)))
-                        (fall (if cast-p (ref-difference rt1 rt2) rt2)))
-                   (unless (and (typep last 'ref-type) (fits-p ctx branch last))
-                     (invalid ctx "type mismatch" insn :expected types :actual (list branch)))
-                   (pop-operands ctx rest insn)
-                   (push-types ctx rest)
-                   (push-types ctx (list fall))))))
+(define-checker (:br_on_cast :br_on_cast_fail) (ctx insn)
+  (destructuring-bind (label rt1 rt2) (insn-args insn)
+    (check-heap-type ctx rt1 insn)
+    (check-heap-type ctx rt2 insn)
+    (unless (val-type-matches-p rt2 rt1 (ctx-types ctx))
+      (invalid ctx "type mismatch" insn :expected (list rt1) :actual (list rt2)))
+    (pop-operands ctx (list rt1) insn)
+    (let* ((types (label-types ctx label insn))
+           (last (car (last types)))
+           (rest (butlast types))
+           (cast-p (eq (insn-op insn) :br_on_cast))
+           (branch (if cast-p rt2 (ref-difference rt1 rt2)))
+           (fall (if cast-p (ref-difference rt1 rt2) rt2)))
+      (unless (and (typep last 'ref-type) (fits-p ctx branch last))
+        (invalid ctx "type mismatch" insn :expected types :actual (list branch)))
+      (pop-operands ctx rest insn)
+      (push-types ctx rest)
+      (push-types ctx (list fall)))))
 
-(set-checker :struct.new
-             (lambda (ctx insn)
-               (let* ((idx (first (instruction-args insn)))
-                      (comp (composite-of ctx idx 'struct-type insn)))
-                 (pop-operands ctx (mapcar #'unpacked-type (struct-type-fields comp)) insn)
-                 (push-types ctx (list (ref-to idx))))))
+(define-checker :struct.new (ctx insn)
+  (let* ((idx (first (insn-args insn)))
+         (comp (composite-of ctx idx 'struct-type insn)))
+    (pop-operands ctx (mapcar #'unpacked-type (struct-type-fields comp)) insn)
+    (push-types ctx (list (ref-to idx)))))
 
-(set-checker :struct.new_default
-             (lambda (ctx insn)
-               (let* ((idx (first (instruction-args insn)))
-                      (comp (composite-of ctx idx 'struct-type insn)))
-                 (unless (every #'field-defaultable-p (struct-type-fields comp))
-                   (invalid ctx "field type is not defaultable" insn))
-                 (push-types ctx (list (ref-to idx))))))
+(define-checker :struct.new_default (ctx insn)
+  (let* ((idx (first (insn-args insn)))
+         (comp (composite-of ctx idx 'struct-type insn)))
+    (unless (every #'field-defaultable-p (struct-type-fields comp))
+      (invalid ctx "field type is not defaultable" insn))
+    (push-types ctx (list (ref-to idx)))))
 
-(set-checker '(:struct.get :struct.get_s :struct.get_u)
-             (lambda (ctx insn)
-               (destructuring-bind (idx field-idx) (instruction-args insn)
-                 (multiple-value-bind (field ref) (struct-field ctx idx field-idx insn)
-                   (let ((packed (keywordp (field-type-storage field))))
-                     (if (eq (instruction-op insn) :struct.get)
-                         (when packed (invalid ctx "field is packed" insn))
-                         (unless packed (invalid ctx "field is unpacked" insn))))
-                   (pop-operands ctx (list ref) insn)
-                   (push-types ctx (list (unpacked-type field)))))))
+(define-checker (:struct.get :struct.get_s :struct.get_u) (ctx insn)
+  (destructuring-bind (idx field-idx) (insn-args insn)
+    (multiple-value-bind (field ref) (struct-field ctx idx field-idx insn)
+      (let ((packed (keywordp (field-type-storage field))))
+        (if (eq (insn-op insn) :struct.get)
+            (when packed (invalid ctx "field is packed" insn))
+            (unless packed (invalid ctx "field is unpacked" insn))))
+      (pop-operands ctx (list ref) insn)
+      (push-types ctx (list (unpacked-type field))))))
 
-(set-checker :struct.set
-             (lambda (ctx insn)
-               (destructuring-bind (idx field-idx) (instruction-args insn)
-                 (multiple-value-bind (field ref) (struct-field ctx idx field-idx insn)
-                   (unless (field-type-mutable field)
-                     (invalid ctx "field is immutable" insn))
-                   (pop-operands ctx (list ref (unpacked-type field)) insn)))))
+(define-checker :struct.set (ctx insn)
+  (destructuring-bind (idx field-idx) (insn-args insn)
+    (multiple-value-bind (field ref) (struct-field ctx idx field-idx insn)
+      (unless (field-type-mutable field)
+        (invalid ctx "field is immutable" insn))
+      (pop-operands ctx (list ref (unpacked-type field)) insn))))
 
 (defun check-mutable-array (ctx field insn)
   (unless (field-type-mutable field)
@@ -985,182 +963,164 @@ TYPE takes."
                  (val-type-matches-p elem-ref storage (ctx-types ctx)))
       (invalid ctx "type mismatch" insn :expected (list storage) :actual (list elem-ref)))))
 
-(set-checker '(:array.new :array.new_default :array.new_fixed :array.new_data :array.new_elem)
-             (lambda (ctx insn)
-               (let* ((args (instruction-args insn))
-                      (idx (first args))
-                      (field (array-field ctx idx insn))
-                      (i32 (i32-type)))
-                 (pop-operands ctx
-                               (ecase (instruction-op insn)
-                                 (:array.new (list (unpacked-type field) i32))
-                                 (:array.new_default
-                                  (unless (field-defaultable-p field)
-                                    (invalid ctx "array type is not defaultable" insn))
-                                  (list i32))
-                                 (:array.new_fixed
-                                  (make-list (second args) :initial-element (unpacked-type field)))
-                                 (:array.new_data
-                                  (check-numeric-array ctx field insn)
-                                  (ctx-ref ctx :data (second args) insn)
-                                  (list i32 i32))
-                                 (:array.new_elem
-                                  (check-elem-to-array ctx field (second args) insn)
-                                  (list i32 i32)))
-                               insn)
-                 (push-types ctx (list (ref-to idx))))))
+(define-checker (:array.new :array.new_default :array.new_fixed :array.new_data :array.new_elem)
+    (ctx insn)
+  (let* ((args (insn-args insn))
+         (idx (first args))
+         (field (array-field ctx idx insn))
+         (i32 (i32-type)))
+    (pop-operands ctx
+                  (ecase (insn-op insn)
+                    (:array.new (list (unpacked-type field) i32))
+                    (:array.new_default
+                     (unless (field-defaultable-p field)
+                       (invalid ctx "array type is not defaultable" insn))
+                     (list i32))
+                    (:array.new_fixed
+                     (make-list (second args) :initial-element (unpacked-type field)))
+                    (:array.new_data
+                     (check-numeric-array ctx field insn)
+                     (ctx-ref ctx :data (second args) insn)
+                     (list i32 i32))
+                    (:array.new_elem
+                     (check-elem-to-array ctx field (second args) insn)
+                     (list i32 i32)))
+                  insn)
+    (push-types ctx (list (ref-to idx)))))
 
-(set-checker '(:array.get :array.get_s :array.get_u)
-             (lambda (ctx insn)
-               (let* ((idx (first (instruction-args insn)))
-                      (field (array-field ctx idx insn))
-                      (packed (keywordp (field-type-storage field))))
-                 (if (eq (instruction-op insn) :array.get)
-                     (when packed (invalid ctx "array is packed" insn))
-                     (unless packed (invalid ctx "array is unpacked" insn)))
-                 (pop-operands ctx (list (ref-to idx t) (i32-type)) insn)
-                 (push-types ctx (list (unpacked-type field))))))
+(define-checker (:array.get :array.get_s :array.get_u) (ctx insn)
+  (let* ((idx (first (insn-args insn)))
+         (field (array-field ctx idx insn))
+         (packed (keywordp (field-type-storage field))))
+    (if (eq (insn-op insn) :array.get)
+        (when packed (invalid ctx "array is packed" insn))
+        (unless packed (invalid ctx "array is unpacked" insn)))
+    (pop-operands ctx (list (ref-to idx t) (i32-type)) insn)
+    (push-types ctx (list (unpacked-type field)))))
 
-(set-checker :array.set
-             (lambda (ctx insn)
-               (let* ((idx (first (instruction-args insn)))
-                      (field (array-field ctx idx insn)))
-                 (check-mutable-array ctx field insn)
-                 (pop-operands ctx (list (ref-to idx t) (i32-type) (unpacked-type field)) insn))))
+(define-checker :array.set (ctx insn)
+  (let* ((idx (first (insn-args insn)))
+         (field (array-field ctx idx insn)))
+    (check-mutable-array ctx field insn)
+    (pop-operands ctx (list (ref-to idx t) (i32-type) (unpacked-type field)) insn)))
 
-(set-checker :array.len
-             (lambda (ctx insn)
-               (pop-operands ctx (list (abstract-ref :array)) insn)
-               (push-types ctx (list (i32-type)))))
+(define-checker :array.len (ctx insn)
+  (pop-operands ctx (list (abstract-ref :array)) insn)
+  (push-types ctx (list (i32-type))))
 
-(set-checker :array.fill
-             (lambda (ctx insn)
-               (let* ((idx (first (instruction-args insn)))
-                      (field (array-field ctx idx insn))
-                      (i32 (i32-type)))
-                 (check-mutable-array ctx field insn)
-                 (pop-operands ctx (list (ref-to idx t) i32 (unpacked-type field) i32) insn))))
+(define-checker :array.fill (ctx insn)
+  (let* ((idx (first (insn-args insn)))
+         (field (array-field ctx idx insn))
+         (i32 (i32-type)))
+    (check-mutable-array ctx field insn)
+    (pop-operands ctx (list (ref-to idx t) i32 (unpacked-type field) i32) insn)))
 
-(set-checker :array.copy
-             (lambda (ctx insn)
-               (destructuring-bind (dst src) (instruction-args insn)
-                 (let ((dst-field (array-field ctx dst insn))
-                       (src-field (array-field ctx src insn))
-                       (i32 (i32-type)))
-                   (check-mutable-array ctx dst-field insn)
-                   (unless (storage-matches-p (field-type-storage src-field)
-                                              (field-type-storage dst-field) (ctx-types ctx))
-                     (invalid ctx "array types do not match" insn))
-                   (pop-operands ctx (list (ref-to dst t) i32 (ref-to src t) i32 i32) insn)))))
+(define-checker :array.copy (ctx insn)
+  (destructuring-bind (dst src) (insn-args insn)
+    (let ((dst-field (array-field ctx dst insn))
+          (src-field (array-field ctx src insn))
+          (i32 (i32-type)))
+      (check-mutable-array ctx dst-field insn)
+      (unless (storage-matches-p (field-type-storage src-field)
+                                 (field-type-storage dst-field) (ctx-types ctx))
+        (invalid ctx "array types do not match" insn))
+      (pop-operands ctx (list (ref-to dst t) i32 (ref-to src t) i32 i32) insn))))
 
-(set-checker '(:array.init_data :array.init_elem)
-             (lambda (ctx insn)
-               (destructuring-bind (idx seg) (instruction-args insn)
-                 (let ((field (array-field ctx idx insn))
-                       (i32 (i32-type)))
-                   (check-mutable-array ctx field insn)
-                   (if (eq (instruction-op insn) :array.init_data)
-                       (progn (check-numeric-array ctx field insn)
-                         (ctx-ref ctx :data seg insn))
-                       (check-elem-to-array ctx field seg insn))
-                   (pop-operands ctx (list (ref-to idx t) i32 i32 i32) insn)))))
+(define-checker (:array.init_data :array.init_elem) (ctx insn)
+  (destructuring-bind (idx seg) (insn-args insn)
+    (let ((field (array-field ctx idx insn))
+          (i32 (i32-type)))
+      (check-mutable-array ctx field insn)
+      (cond ((eq (insn-op insn) :array.init_data)
+             (check-numeric-array ctx field insn)
+             (ctx-ref ctx :data seg insn))
+            (t (check-elem-to-array ctx field seg insn)))
+      (pop-operands ctx (list (ref-to idx t) i32 i32 i32) insn))))
 
-(set-checker :drop (lambda (ctx insn) (pop-operands ctx '(:any) insn)))
+(define-checker :drop (ctx insn)
+  (pop-operands ctx '(:any) insn))
 
-(set-checker :select
-             (lambda (ctx insn)
-               (let ((args (instruction-args insn))
-                     (i32 (i32-type)))
-                 (if args
-                     (let ((types (first args)))
-                       (unless (= 1 (length types))
-                         (invalid ctx "invalid result arity" insn))
-                       (let ((type (first types)))
-                         (pop-operands ctx (list type type i32) insn)
-                         (push-types ctx (list type))))
-                     ;; Untyped: the value operands' type comes from the one known.
-                     (let* ((frame (top-frame ctx))
-                            (top (subseq (vctx-stack ctx) 0 (min 3 (frame-count ctx frame))))
-                            (type (find-if-not (lambda (v) (eq v '%bottom)) (rest top))))
-                       (when (and type (not (typep type 'num-type)))
-                         (invalid ctx "type mismatch" insn :expected (list :num :num i32)
-                                                           :actual (reverse top)))
-                       (pop-operands ctx (if type (list type type i32) (list :num :num i32)) insn)
-                       (push-types ctx (list (or type '%bottom))))))))
+(define-checker :select (ctx insn)
+  (let ((args (insn-args insn))
+        (i32 (i32-type)))
+    (if args
+        (let ((types (first args)))
+          (unless (= 1 (length types))
+            (invalid ctx "invalid result arity" insn))
+          (let ((type (first types)))
+            (pop-operands ctx (list type type i32) insn)
+            (push-types ctx (list type))))
+        ;; Untyped: the value operands' type comes from the one known.
+        (let* ((frame (top-frame ctx))
+               (top (subseq (vctx-stack ctx) 0 (min 3 (frame-count ctx frame))))
+               (type (find-if-not (lambda (v) (eq v '%bottom)) (rest top))))
+          (when (and type (not (typep type 'num-type)))
+            (invalid ctx "type mismatch" insn :expected (list :num :num i32)
+                                              :actual (reverse top)))
+          (pop-operands ctx (if type (list type type i32) (list :num :num i32)) insn)
+          (push-types ctx (list (or type '%bottom)))))))
 
-(set-checker :global.get
-             (lambda (ctx insn)
-               (let ((global (ctx-ref ctx :global (first (instruction-args insn)) insn)))
-                 (push-types ctx (list (global-val-type global))))))
+(define-checker :global.get (ctx insn)
+  (let ((global (ctx-ref ctx :global (first (insn-args insn)) insn)))
+    (push-types ctx (list (global-val-type global)))))
 
-(set-checker :global.set
-             (lambda (ctx insn)
-               (let ((global (ctx-ref ctx :global (first (instruction-args insn)) insn)))
-                 (unless (global-mutable global)
-                   (invalid ctx "immutable global" insn))
-                 (pop-operands ctx (list (global-val-type global)) insn))))
+(define-checker :global.set (ctx insn)
+  (let ((global (ctx-ref ctx :global (first (insn-args insn)) insn)))
+    (unless (global-mutable global)
+      (invalid ctx "immutable global" insn))
+    (pop-operands ctx (list (global-val-type global)) insn)))
 
 (defun table-of (ctx insn &optional (n 0))
   "Values: the table of argument N of INSN, its ref type and its address type."
-  (let ((table (ctx-ref ctx :table (nth n (instruction-args insn)) insn)))
+  (let ((table (ctx-ref ctx :table (nth n (insn-args insn)) insn)))
     (values table (table-ref-type table) (address-type (table-limits table)))))
 
-(set-checker :table.get
-             (lambda (ctx insn)
-               (multiple-value-bind (table ref addr) (table-of ctx insn)
-                 (declare (ignore table))
-                 (pop-operands ctx (list addr) insn)
-                 (push-types ctx (list ref)))))
+(define-checker :table.get (ctx insn)
+  (multiple-value-bind (table ref addr) (table-of ctx insn)
+    (declare (ignore table))
+    (pop-operands ctx (list addr) insn)
+    (push-types ctx (list ref))))
 
-(set-checker :table.set
-             (lambda (ctx insn)
-               (multiple-value-bind (table ref addr) (table-of ctx insn)
-                 (declare (ignore table))
-                 (pop-operands ctx (list addr ref) insn))))
+(define-checker :table.set (ctx insn)
+  (multiple-value-bind (table ref addr) (table-of ctx insn)
+    (declare (ignore table))
+    (pop-operands ctx (list addr ref) insn)))
 
-(set-checker :table.size
-             (lambda (ctx insn)
-               (multiple-value-bind (table ref addr) (table-of ctx insn)
-                 (declare (ignore table ref))
-                 (push-types ctx (list addr)))))
+(define-checker :table.size (ctx insn)
+  (multiple-value-bind (table ref addr) (table-of ctx insn)
+    (declare (ignore table ref))
+    (push-types ctx (list addr))))
 
-(set-checker :table.grow
-             (lambda (ctx insn)
-               (multiple-value-bind (table ref addr) (table-of ctx insn)
-                 (declare (ignore table))
-                 (pop-operands ctx (list ref addr) insn)
-                 (push-types ctx (list addr)))))
+(define-checker :table.grow (ctx insn)
+  (multiple-value-bind (table ref addr) (table-of ctx insn)
+    (declare (ignore table))
+    (pop-operands ctx (list ref addr) insn)
+    (push-types ctx (list addr))))
 
-(set-checker :table.fill
-             (lambda (ctx insn)
-               (multiple-value-bind (table ref addr) (table-of ctx insn)
-                 (declare (ignore table))
-                 (pop-operands ctx (list addr ref addr) insn))))
+(define-checker :table.fill (ctx insn)
+  (multiple-value-bind (table ref addr) (table-of ctx insn)
+    (declare (ignore table))
+    (pop-operands ctx (list addr ref addr) insn)))
 
-(set-checker :table.copy
-             (lambda (ctx insn)
-               (multiple-value-bind (dst dst-ref dst-addr) (table-of ctx insn 0)
-                 (declare (ignore dst))
-                 (multiple-value-bind (src src-ref src-addr) (table-of ctx insn 1)
-                   (declare (ignore src))
-                   (unless (val-type-matches-p src-ref dst-ref (ctx-types ctx))
-                     (invalid ctx "type mismatch" insn :expected (list dst-ref)
-                                                       :actual (list src-ref)))
-                   (pop-operands ctx (list dst-addr src-addr (copy-length-type dst-addr src-addr)) insn)))))
+(define-checker :table.copy (ctx insn)
+  (multiple-value-bind (dst dst-ref dst-addr) (table-of ctx insn 0)
+    (declare (ignore dst))
+    (multiple-value-bind (src src-ref src-addr) (table-of ctx insn 1)
+      (declare (ignore src))
+      (unless (val-type-matches-p src-ref dst-ref (ctx-types ctx))
+        (invalid ctx "type mismatch" insn :expected (list dst-ref) :actual (list src-ref)))
+      (pop-operands ctx (list dst-addr src-addr (copy-length-type dst-addr src-addr)) insn))))
 
-(set-checker :table.init
-             (lambda (ctx insn)
-               (multiple-value-bind (table ref addr) (table-of ctx insn 0)
-                 (declare (ignore table))
-                 (let ((elem-ref (elem-ref-type (ctx-ref ctx :elem (second (instruction-args insn))
-                                                         insn))))
-                   (unless (val-type-matches-p elem-ref ref (ctx-types ctx))
-                     (invalid ctx "type mismatch" insn :expected (list ref) :actual (list elem-ref)))
-                   (pop-operands ctx (list addr (i32-type) (i32-type)) insn)))))
+(define-checker :table.init (ctx insn)
+  (multiple-value-bind (table ref addr) (table-of ctx insn 0)
+    (declare (ignore table))
+    (let ((elem-ref (elem-ref-type (ctx-ref ctx :elem (second (insn-args insn)) insn))))
+      (unless (val-type-matches-p elem-ref ref (ctx-types ctx))
+        (invalid ctx "type mismatch" insn :expected (list ref) :actual (list elem-ref)))
+      (pop-operands ctx (list addr (i32-type) (i32-type)) insn))))
 
-(set-checker :elem.drop
-             (lambda (ctx insn)
-               (ctx-ref ctx :elem (first (instruction-args insn)) insn)))
+(define-checker :elem.drop (ctx insn)
+  (ctx-ref ctx :elem (first (insn-args insn)) insn))
 
 ;;; Expressions
 
@@ -1185,20 +1145,20 @@ them must be set before it is read."
   "INSN may appear in a constant expression: constants, ref.null, ref.func,
 global.get of an immutable global, the extended-constant i32 / i64 add, sub and
 mul, and the GC allocations and conversions."
-  (case (instruction-op insn)
+  (case (insn-op insn)
     ((:i32.const :i64.const :f32.const :f64.const :v128.const :ref.null :ref.func
       :i32.add :i32.sub :i32.mul :i64.add :i64.sub :i64.mul
       :struct.new :struct.new_default :array.new :array.new_default :array.new_fixed
       :ref.i31 :any.convert_extern :extern.convert_any)
      t)
     (:global.get
-     (let* ((n (idx-number (first (instruction-args insn))))
+     (let* ((n (idx-number (first (insn-args insn))))
             (space (ctx-space ctx :global))
             (limit (or (vctx-global-limit ctx) (length space))))
        (cond ((and (integerp n) (< -1 n limit)) (not (global-mutable (svref space n))))
              ;; a defined global: refused when mutable, else unknown (not visible)
              ((and (integerp n) (< -1 n (length space)) (global-mutable (svref space n))) nil)
-             (t (ctx-ref ctx :global (first (instruction-args insn)) insn)))))
+             (t (ctx-ref ctx :global (first (insn-args insn)) insn)))))
     (t nil)))
 
 (defun check-const-expression (ctx instrs head type

@@ -267,6 +267,42 @@
         "one condition per bad func")
     (ok (and restarts (every #'identity restarts)) "skip-field visible with the condition")))
 
+(defun skipped-indices (function)
+  "The index of each field FUNCTION reports, NIL for a rec group, each skipped."
+  (let ((seen '()))
+    (handler-bind ((wasm-validation-error
+                     (lambda (c)
+                       (let ((index (wasm-validation-error-index c)))
+                         (push (and index (idx-value index)) seen))
+                       (skip-field c))))
+      (funcall function))
+    (nreverse seen)))
+
+(deftest duplicate-exports-by-entry-point
+  (let ((exports "(export `a` (func 0)) (export `b` (func 0)) (export `a` (func 0)) (export `a` (func 0))"))
+    (ok (equal '(2 3) (skipped-indices
+                       (lambda () (validate-module (m (format nil "(module (func) ~A)" exports))))))
+        "a whole module: each one after the first")
+    (let ((mod (m "(module (func))")))
+      (ok (equal '(0 2 3) (skipped-indices
+                           (lambda () (validate-fields (new-fields exports mod) mod))))
+          "fields: every one that shares its name"))))
+
+(deftest type-indices-end-at-the-rec-group
+  (flet ((bad (text) (skipped-indices (lambda () (validate-module (m text))))))
+    (ok (equal '() (bad "(module (type (func)) (rec (type (struct (field (ref 2)))) (type (struct (field (ref 1))))))"))
+        "types of one group name each other")
+    (ok (equal '(nil) (bad "(module (type (func)) (rec (type (struct)) (type (struct (field (ref 3))))) (type (struct)))"))
+        "a type after the group: the group is reported")
+    (ok (equal '(0) (bad "(module (type (struct (field (ref 1)))) (type (struct)))"))
+        "a type alone is a group of one")))
+
+(deftest validate-fields-type-of-the-module
+  (let ((mod (m "(module (rec (type (struct (field (ref 1)))) (type (struct (field (ref 0)))))
+                         (type (sub (struct))) (type (sub 2 (struct (field i32)))))")))
+    (ok (equal '() (skipped-indices (lambda () (validate-fields (module-fields mod) mod))))
+        "a type listed twice keeps its first index")))
+
 (deftest validate-module-messages
   (loop for (wat message)
           in '(("(module (func) (export `a` (func 0)) (export `a` (func 0)))" "duplicate export name")

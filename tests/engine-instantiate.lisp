@@ -186,3 +186,19 @@
           (ok (equal "wasm.read" (name span)))
           (ok (search (list "wasm.octets" (length octets)) (stack-telemetry:telemetry-span-attributes span)
                       :test #'equalp)))))))
+
+(deftest write-wasm-has-a-span
+  (let* ((stack-telemetry:*telemetry-backend* (stack-telemetry:make-recording-telemetry-backend))
+         (mod (module-of "(module (func nop))"))
+         (octets (write-wasm mod)))
+    (reinitialize-instance (first (func-body (first (module-funcs mod)))) :op :no-such-op)
+    (ok (typep (caught (write-wasm mod)) 'wasm-encode-error))
+    (let ((spans (reverse (stack-telemetry:recorded-spans stack-telemetry:*telemetry-backend*))))
+      (ok (equal '(("wasm.write" :ok) ("wasm.write" :error))
+                 (loop for span in spans
+                       collect (list (stack-telemetry:telemetry-span-name span)
+                                     (stack-telemetry:telemetry-span-status span))))
+          "an encode error fails its span")
+      (ok (search (list "wasm.octets" (length octets))
+                  (stack-telemetry:telemetry-span-attributes (first spans))
+                  :test #'equalp)))))

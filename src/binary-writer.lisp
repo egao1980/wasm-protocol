@@ -4,7 +4,8 @@
 ;;; name section and the cl-stack.comments section.
 
 (defun encode-error (node control &rest args)
-  (error 'wasm-encode-error :node node :message (apply #'format nil control args)))
+  (error 'wasm-encode-error :node (ordinary-instruction node)
+                            :message (apply #'format nil control args)))
 
 (defvar *type-index* nil
   "Type use -> type index of the module being written (EQ hash table).")
@@ -129,7 +130,7 @@ implicit type; and the type-use -> index table."
                (declare (ignore first))
                (case op
                  ((:block :loop :if :try_table)
-                  (let ((bt (instruction-block-type insn)))
+                  (let ((bt (insn-block-type insn)))
                     (unless (short-block-type-p bt) (visit-use bt))))
                  ((:call_indirect :return_call_indirect) (visit-use second)))))
       (dolist (field fields)
@@ -190,24 +191,22 @@ size) or an implicit (params . results)."
 
 ;;; Instructions
 
-(defun out-opcode (sink insn)
-  (let ((code (gethash (instruction-op insn) *opcode-by-op*)))
-    (unless code
-      (encode-error insn "~(~A~) has no binary encoding" (instruction-op insn)))
-    (out-byte sink (car code))
-    (when (cdr code) (out-u sink (cdr code)))))
+(defun out-opcode (sink info)
+  (destructuring-bind (byte . sub) (op-info-opcode info)
+    (out-byte sink byte)
+    (when sub (out-u sink sub))))
 
 (defun int-arg (insn bits)
-  (let ((value (first (instruction-args insn))))
+  (let ((value (first (insn-args insn))))
     (unless (integerp value)
-      (encode-error insn "~(~A~) argument ~S has no encoding" (instruction-op insn) value))
+      (encode-error insn "~(~A~) argument ~S has no encoding" (insn-op insn) value))
     (let ((value (ldb (byte bits 0) value)))
       (if (logbitp (1- bits) value) (- value (ash 1 bits)) value))))
 
 (defun bits-arg (insn bits)
-  (let ((value (first (instruction-args insn))))
+  (let ((value (first (insn-args insn))))
     (unless (and (integerp value) (<= 0 value) (< value (ash 1 bits)))
-      (encode-error insn "~(~A~) argument ~S has no encoding" (instruction-op insn) value))
+      (encode-error insn "~(~A~) argument ~S has no encoding" (insn-op insn) value))
     value))
 
 (defun out-block-type (sink use insn)
@@ -232,16 +231,16 @@ size) or an implicit (params . results)."
     (out-u sink (memarg-offset memarg))))
 
 (defun v128-bits-arg (insn)
-  (let ((args (instruction-args insn)))
+  (let ((args (insn-args insn)))
     (unless (and (null (rest args)) (integerp (first args)) (<= 0 (first args))
                  (< (first args) (ash 1 128)))
       (encode-error insn "v128.const argument ~S has no encoding" args))
     (first args)))
 
 (defun out-instr (sink insn)
-  (let* ((op (instruction-op insn))
+  (let* ((op (insn-op insn))
          (info (op-info-of op))
-         (args (instruction-args insn)))
+         (args (insn-args insn)))
     (unless info (encode-error insn "unknown instruction ~S" op))
     (case (op-info-imm info)
       (:select
@@ -256,27 +255,27 @@ size) or an implicit (params . results)."
          (unless (typep type 'ref-type)
            (encode-error insn "~(~A~) argument ~S is not a reference type" op type))
          (out-byte sink #xFB)
-         (out-u sink (+ (cdr (gethash op *opcode-by-op*)) (if (ref-type-nullable type) 1 0)))
+         (out-u sink (+ (cdr (op-info-opcode info)) (if (ref-type-nullable type) 1 0)))
          (out-heap-type sink (ref-type-heap-type type) insn)))
       (t
-       (out-opcode sink insn)
+       (out-opcode sink info)
        (ecase (op-info-imm info)
          (:none)
          ((:block :loop :if)
-          (out-block-type sink (instruction-block-type insn) insn)
-          (out-instrs sink (instruction-body insn))
-          (when (and (eq op :if) (instruction-else insn))
+          (out-block-type sink (insn-block-type insn) insn)
+          (out-instrs sink (insn-body insn))
+          (when (and (eq op :if) (insn-else insn))
             (out-byte sink #x05)
-            (out-instrs sink (instruction-else insn)))
+            (out-instrs sink (insn-else insn)))
           (out-byte sink #x0B))
          (:try-table
-          (out-block-type sink (instruction-block-type insn) insn)
+          (out-block-type sink (insn-block-type insn) insn)
           (out-vec sink (first args)
                    (lambda (clause)
                      (out-byte sink (ecase (first clause)
                                       (:catch 0) (:catch_ref 1) (:catch_all 2) (:catch_all_ref 3)))
                      (dolist (idx (rest clause)) (out-idx sink idx))))
-          (out-instrs sink (instruction-body insn))
+          (out-instrs sink (insn-body insn))
           (out-byte sink #x0B))
          ((:label :func :local :global :elem :data :table :type :tag)
           (out-idx sink (first args)))
@@ -315,20 +314,22 @@ size) or an implicit (params . results)."
          (:f32 (out-fixed sink (bits-arg insn 32) 4))
          (:f64 (out-fixed sink (bits-arg insn 64) 8)))))))
 
-(defun out-instrs (sink instrs)
-  (dolist (insn instrs) (out-instr sink insn)))
+(defun out-instrs (sink code)
+  (walk-immediates (lambda (op a b insn)
+                     (declare (ignore op a b))
+                     (out-instr sink insn))
+                   code))
 
 (defun out-expr (sink instrs)
   (out-instrs sink instrs)
   (out-byte sink #x0B))
 
-(defun uses-data-count-p (instrs)
-  (dolist (insn instrs nil)
-    (when (or (member (instruction-op insn)
-                      '(:memory.init :data.drop :array.new_data :array.init_data))
-              (uses-data-count-p (instruction-body insn))
-              (uses-data-count-p (instruction-else insn)))
-      (return t))))
+(defun uses-data-count-p (code)
+  (walk-immediates (lambda (op a b insn)
+                     (declare (ignore a b insn))
+                     (when (member op '(:memory.init :data.drop :array.new_data :array.init_data))
+                       (return-from uses-data-count-p t)))
+                   code :recursive t))
 
 ;;; Sections
 
@@ -362,7 +363,7 @@ size) or an implicit (params . results)."
          (eq :func (ref-type-heap-type type))
          (every (lambda (item)
                   (and (consp item) (null (cdr item))
-                       (eq :ref.func (instruction-op (first item)))))
+                       (eq :ref.func (insn-op (first item)))))
                 (elem-items elem)))))
 
 (defun out-elem (sink elem)
@@ -384,7 +385,7 @@ size) or an implicit (params . results)."
     (cond (funcs
            (unless (eql flags 0) (out-byte sink 0))
            (out-vec sink (elem-items elem)
-                    (lambda (item) (out-idx sink (first (instruction-args (first item)))))))
+                    (lambda (item) (out-idx sink (first (insn-args (first item)))))))
           (t
            (unless (eql flags 4) (out-ref-type sink (elem-ref-type elem) elem))
            (out-vec sink (elem-items elem) (lambda (item) (out-expr sink item)))))))
@@ -411,22 +412,23 @@ size) or an implicit (params . results)."
   (let ((entry (make-sink)))
     (out-vec entry (local-runs (func-locals func))
              (lambda (run) (out-u entry (car run)) (out-vt entry (cdr run) func)))
-    (out-expr entry (func-body func))
+    (out-expr entry (func-code func))
     (out-sized sink entry)))
 
 ;;; The name section
 
-(defun labelled-instructions (instrs)
-  "Block, loop and if instructions of INSTRS in preorder."
-  (let ((out '()))
-    (labels ((walk (list)
-               (dolist (insn list)
-                 (when (member (instruction-op insn) '(:block :loop :if :try_table))
-                   (push insn out))
-                 (walk (instruction-body insn))
-                 (walk (instruction-else insn)))))
-      (walk instrs))
-    (nreverse out)))
+(defun label-names (code)
+  "((index . label) ...) of the block, loop, if and try_table instructions of CODE
+in preorder that have one."
+  (let ((i -1) (map '()))
+    (walk-immediates (lambda (op a b insn)
+                       (declare (ignore a b))
+                       (when (member op '(:block :loop :if :try_table))
+                         (incf i)
+                         (let ((label (insn-label insn)))
+                           (when label (push (cons i label) map)))))
+                     code :recursive t)
+    (nreverse map)))
 
 (defun name-map (nodes name-of)
   "((index . name) ...) of the sequence NODES with a non-NIL name."
@@ -482,9 +484,7 @@ size) or an implicit (params . results)."
                  t)))
       (sub 1 (direct funcs #'func-name))
       (sub 2 (indirect (indirect-map funcs #'local-names)))
-      (sub 3 (indirect (indirect-map funcs (lambda (f) ; an import's body is empty
-                                             (name-map (labelled-instructions (func-body f))
-                                                       #'instruction-label)))))
+      (sub 3 (indirect (indirect-map funcs (lambda (f) (label-names (func-code f))))))
       (sub 4 (direct types #'type-def-name))
       (sub 5 (direct (index-space fields :table) #'table-name))
       (sub 6 (direct (index-space fields :memory) #'memory-name))
@@ -519,14 +519,11 @@ size) or an implicit (params . results)."
 the custom-section fields in written order."
   (let ((entries '())
         (fields (module-fields module)))
-    (labels ((note (key target node)
-               (loop for (slot comments) in (list (list 0 (node-comments node))
-                                                  (list 1 (node-trailing-comments node))
-                                                  (list 2 (and (typep node 'instruction)
-                                                               (instruction-else-trailing-comments node))))
+    (labels ((note (key target &rest slots)
+               (loop for comments in slots
+                     for slot from 0
                      when comments
-                       do (push (list (append key (list slot)) target slot comments node)
-                                entries)))
+                       do (push (list (append key (list slot)) target slot comments) entries)))
              (target (tag &rest parts)
                (let ((sink (make-sink)))
                  (out-byte sink tag)
@@ -535,27 +532,28 @@ the custom-section fields in written order."
                             (:byte (out-byte sink value))
                             (:u32 (out-u sink value))))
                  (sink-octets sink)))
-             (exprs (section index expr k instrs)
+             (exprs (section index expr k code)
                (let ((n -1))
-                 (labels ((walk (list)
-                            (dolist (insn list)
-                              (incf n)
-                              (note (list 2 section index expr (or k -1) n)
-                                    (if k
-                                        (target 2 :byte section :u32 index :byte expr
-                                                  :u32 k :u32 n)
-                                        (target 2 :byte section :u32 index :byte expr
-                                                  :u32 n))
-                                    insn)
-                              (walk (instruction-body insn))
-                              (walk (instruction-else insn)))))
-                   (walk instrs))))
+                 (walk-immediates
+                  (lambda (op a b insn)
+                    (declare (ignore op a b))
+                    (incf n)
+                    (multiple-value-bind (comments trailing else-trailing) (insn-comments insn)
+                      (when (or comments trailing else-trailing)
+                        (note (list 2 section index expr (or k -1) n)
+                              (if k
+                                  (target 2 :byte section :u32 index :byte expr
+                                            :u32 k :u32 n)
+                                  (target 2 :byte section :u32 index :byte expr
+                                            :u32 n))
+                              comments trailing else-trailing))))
+                  code :recursive t)))
              (section-of (field)
                (typecase field
                  (type-def :type) (wasm-import :import) (func :func) (table :table)
                  (memory :memory) (global :global) (tag :tag) (wasm-export :export) (start :start)
                  (element-segment :elem) (data-segment :data) (custom-section :custom))))
-      (note (list 0) (target 0) module)
+      (note (list 0) (target 0) (node-comments module) (node-trailing-comments module))
       (let ((counters (make-hash-table :test 'eq)))
         (dolist (field (loop for f in fields
                              if (typep f 'rec-group) append (rec-group-types f)
@@ -567,9 +565,10 @@ the custom-section fields in written order."
                             (prog1 (gethash section counters 0)
                               (incf (gethash section counters 0))))))
             (when (and byte index)
-              (note (list 1 byte index) (target 1 :byte byte :u32 index) field)
+              (note (list 1 byte index) (target 1 :byte byte :u32 index)
+                    (node-comments field) (node-trailing-comments field))
               (typecase field
-                (func (exprs byte index 0 nil (func-body field)))
+                (func (exprs byte index 0 nil (func-code field)))
                 (global (exprs byte index 1 nil (global-init field)))
                 (table (exprs byte index 5 nil (table-init field)))
                 (element-segment
@@ -588,8 +587,8 @@ the custom-section fields in written order."
         (out-u sink 1)
         (out-vec sink entries
                  (lambda (entry)
-                   (destructuring-bind (key target slot comments node) entry
-                     (declare (ignore key node))
+                   (destructuring-bind (key target slot comments) entry
+                     (declare (ignore key))
                      (out-bytes sink target)
                      (out-byte sink slot)
                      (out-vec sink comments
@@ -637,7 +636,7 @@ the custom-section fields in written order."
                (datas (of 'data-segment))
                (customs (of 'custom-section))
                (written-customs (customs-in-written-order customs))
-               (data-count (some (lambda (f) (uses-data-count-p (func-body f))) funcs)))
+               (data-count (some (lambda (f) (uses-data-count-p (func-code f))) funcs)))
           (when (cdr starts)
             (encode-error (second starts) "a second start function"))
           (labels ((customs-at (placement)
@@ -733,9 +732,15 @@ the custom-section fields in written order."
   "Write MODULE as a WebAssembly (3.0) binary. STREAM NIL returns a fresh octet
 vector; a binary output stream or a pathname (created or superseded) gets the
 octets and MODULE is returned. NAMES writes the name section, COMMENTS the
-cl-stack.comments section."
+cl-stack.comments section. Telemetry span wasm.write, without the time to write
+to STREAM."
   (check-type module wasm-module)
-  (let ((octets (encode-module module names comments)))
+  (let ((octets (stack-telemetry:with-span ("wasm.write" :kind :internal)
+                  (let ((octets (encode-module module names comments)))
+                    (stack-telemetry:set-span-attribute stack-telemetry:*telemetry-backend*
+                                                        stack-telemetry:*current-span*
+                                                        "wasm.octets" (length octets))
+                    octets))))
     (etypecase stream
       (null octets)
       (stream (write-sequence octets stream) module)

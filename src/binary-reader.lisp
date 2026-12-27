@@ -703,7 +703,9 @@ so printed text reads back: a name seen before becomes NAME.1, NAME.2, ..."
   "The label of the DEPTH-th of TARGETS, or NIL when it has none or one nearer has
 the same: a branch written with that name would go to the nearer one."
   (flet ((label (target)
-           (and (typep target '(or instruction code-control)) (instruction-label target))))
+           (typecase target
+             (instruction (instruction-label target))
+             (code-control (control-label target)))))
     (let ((name (label (nth depth targets))))
       (and name
            (loop repeat depth
@@ -744,18 +746,18 @@ the same: a branch written with that name would go to the nearer one."
   "A vector of the comment targets of code INSTRS in preorder: an instruction, or
 (arm . position) in code arms, whose instructions are not materialized."
   (let ((targets (make-array 16 :adjustable t :fill-pointer 0)))
-    (labels ((children (insn)
-               (walk (instruction-body insn))
-               (walk (instruction-else insn)))
-             (walk (code)
+    (labels ((walk (code)
                (if (code-arm-p code)
                    (dotimes (p (code-length code))
                      (vector-push-extend (cons code p) targets)
                      (let ((payload (aref (code-arm-payloads code) p)))
-                       (when (typep payload 'code-control) (children payload))))
+                       (when (typep payload 'code-control)
+                         (walk (control-body payload))
+                         (walk (control-else payload)))))
                    (dolist (insn code)
                      (vector-push-extend insn targets)
-                     (children insn)))))
+                     (walk (instruction-body insn))
+                     (walk (instruction-else insn))))))
       (walk instrs)
       targets)))
 

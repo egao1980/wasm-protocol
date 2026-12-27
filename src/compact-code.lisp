@@ -36,11 +36,11 @@ trailing comments. Treat all values as immutable."))
   annotations)
 
 (defclass code-control ()
-  ((block-type :initarg :block-type :reader instruction-block-type)
-   (args :initarg :args :reader instruction-args)
-   (body :initform nil :reader instruction-body)
-   (else :initform nil :reader instruction-else)
-   (label :initform nil :reader instruction-label)))
+  ((block-type :initarg :block-type :reader control-block-type)
+   (args :initarg :args :reader control-args)
+   (body :initform nil :reader control-body)
+   (else :initform nil :reader control-else)
+   (label :initform nil :reader control-label)))
 
 (defun arm-push (arm op payload)
   (vector-push-extend op (code-arm-ops arm))
@@ -64,11 +64,11 @@ trailing comments. Treat all values as immutable."))
          (table (code-arm-annotations code))
          (notes (and table (gethash position table))))
     (values op
-            (if control (instruction-args control) payload)
-            (and control (instruction-block-type control))
-            (and control (instruction-body control))
-            (and control (instruction-else control))
-            (and control (instruction-label control))
+            (if control (control-args control) payload)
+            (and control (control-block-type control))
+            (and control (control-body control))
+            (and control (control-else control))
+            (and control (control-label control))
             (and notes (aref notes 0))
             (and notes (aref notes 1))
             (and notes (aref notes 2)))))
@@ -201,96 +201,91 @@ for empty code and reuse existing compact arms, including nested arms."
                               :label label :comments comments :trailing-comments trailing
                               :else-trailing-comments else-trailing))
 
-;;; The existing checkers read one instruction at a time. Each active
-;;; opaque arm owns its cursor, so recursion cannot overwrite the parent.
+;;; The checkers take an instruction, or in packed and foreign code its place.
+;;; One place per active arm. The INSN- readers accept both: a method for places on
+;;; the INSTRUCTION- readers would slow every interpreter that calls those (#78).
 
-(defclass code-cursor ()
-  ((op :reader instruction-op)
-   (args :reader instruction-args)
-   (block-type :reader instruction-block-type)
-   (body :reader instruction-body)
-   (else :reader instruction-else)
-   (label :reader instruction-label)
-   (comments :reader node-comments)
-   (trailing :reader node-trailing-comments)
-   (else-trailing :reader instruction-else-trailing-comments)))
-
-;; Specializing on the cursor lets CLOS resolve its slot locations once
-;; per sequence. Each recursive arm gets a distinct cursor.
-(defmethod visit-compact-arm ((cursor code-cursor) function code)
-  (dotimes (i (code-length code))
-    (multiple-value-bind (op args use body else label comments trailing else-trailing)
-        (code-values code i)
-      (setf (slot-value cursor 'op) op
-            (slot-value cursor 'args) args
-            (slot-value cursor 'block-type) use
-            (slot-value cursor 'body) body
-            (slot-value cursor 'else) else
-            (slot-value cursor 'label) label
-            (slot-value cursor 'comments) comments
-            (slot-value cursor 'trailing) trailing
-            (slot-value cursor 'else-trailing) else-trailing)
-      (funcall function cursor))))
-
-(defun walk-code (function code)
-  "Visit each direct instruction in order. FUNCTION must not retain its argument."
-  (when code
-    (if (listp code)
-        (mapc function code)
-        (visit-compact-arm (make-instance 'code-cursor) function code))))
-
-;;; Validation reads the two common immediates directly. For the rules
-;;; that need a list or a block, this position implements just the readers
-;;; they use. There is only one such location per active arm.
-
-(defstruct (compact-location (:constructor make-compact-location (code)))
+(defstruct (code-place (:constructor make-code-place (code)))
   code (position 0))
 
-(defun location-values (location)
-  (compact-position (compact-location-code location)
-                    (compact-location-position location)))
+(defun place-values (place)
+  (code-values (code-place-code place) (code-place-position place)))
 
-(defmethod instruction-op ((insn compact-location))
-  (values (location-values insn)))
+(defun insn-op (insn)
+  (if (code-place-p insn) (values (place-values insn)) (instruction-op insn)))
 
-(defmethod instruction-args ((insn compact-location))
-  (multiple-value-bind (op kind arg) (location-values insn)
-    (declare (ignore op))
-    (decode-operands kind arg)))
+(defun insn-args (insn)
+  (if (code-place-p insn) (nth-value 1 (place-values insn)) (instruction-args insn)))
 
-(defmethod instruction-block-type ((insn compact-location))
-  (compact-extra-type (nth-value 3 (location-values insn))))
+(defun insn-block-type (insn)
+  (if (code-place-p insn) (nth-value 2 (place-values insn)) (instruction-block-type insn)))
 
-(defmethod instruction-body ((insn compact-location))
-  (compact-extra-body (nth-value 3 (location-values insn))))
+(defun insn-body (insn)
+  (if (code-place-p insn) (nth-value 3 (place-values insn)) (instruction-body insn)))
 
-(defmethod instruction-else ((insn compact-location))
-  (compact-extra-else (nth-value 3 (location-values insn))))
+(defun insn-else (insn)
+  (if (code-place-p insn) (nth-value 4 (place-values insn)) (instruction-else insn)))
+
+(defun insn-label (insn)
+  (if (code-place-p insn) (nth-value 5 (place-values insn)) (instruction-label insn)))
+
+(defun insn-comments (insn)
+  "Values: the comments, trailing and else trailing comments of INSN. Decodes no
+arguments: the writer asks for every instruction."
+  (if (code-place-p insn)
+      (let ((code (code-place-code insn)) (position (code-place-position insn)))
+        (if (compact-arm-p code)
+            (let ((extra (nth-value 3 (compact-position code position))))
+              (when extra
+                (values (compact-extra-comments extra) (compact-extra-trailing extra)
+                        (compact-extra-else-trailing extra))))
+            (values-list (nthcdr 6 (multiple-value-list (code-values code position))))))
+      (values (node-comments insn) (node-trailing-comments insn)
+              (instruction-else-trailing-comments insn))))
+
+(defun ordinary-instruction (insn)
+  "INSN, or a fresh instruction for a place: a place never leaves its walk."
+  (if (code-place-p insn)
+      (multiple-value-call #'expand-instruction (place-values insn))
+      insn))
 
 (defun walk-immediates (function code &key recursive)
   "Call FUNCTION on op, first two immediates (unnamed singleton indices
-as integers for compact code) and a temporary instruction location.
-When RECURSIVE, descend in preorder, then arm before else arm."
+as integers for compact code) and the instruction: an ordinary one, or for other
+code a CODE-PLACE that is moved on after the call. When RECURSIVE, descend in
+preorder, then arm before else arm."
   (labels ((walk (arm)
-             (when arm
-               (if (compact-arm-p arm)
-                   (let ((location (make-compact-location arm)))
-                     (dotimes (i (length (compact-arm-tags arm)))
-                       (setf (compact-location-position location) i)
-                       (multiple-value-bind (op kind arg extra) (compact-position arm i)
-                         (if (= kind 3)
-                             (funcall function op (svref arg 0) (svref arg 1) location)
-                             (funcall function op arg nil location))
-                         (when (and recursive extra)
-                           (walk (compact-extra-body extra))
-                           (walk (compact-extra-else extra))))))
-                   (walk-code #'visit arm))))
-           (visit (insn)
-             (let ((args (instruction-args insn)))
-               (funcall function (instruction-op insn) (first args) (second args) insn))
-             (when recursive
-               (walk (instruction-body insn))
-               (walk (instruction-else insn)))))
+             (cond ((listp arm) (walk-list arm))
+                   ((compact-arm-p arm) (walk-packed arm))
+                   (t (walk-foreign arm))))
+           (walk-list (arm)
+             (dolist (insn arm)
+               (let ((args (instruction-args insn)))
+                 (funcall function (instruction-op insn) (first args) (second args) insn))
+               (when recursive
+                 (walk (instruction-body insn))
+                 (walk (instruction-else insn)))))
+           (walk-packed (arm)
+             (let ((place (make-code-place arm)))
+               (dotimes (i (length (compact-arm-tags arm)))
+                 (setf (code-place-position place) i)
+                 (multiple-value-bind (op kind arg extra) (compact-position arm i)
+                   (if (= kind 3)
+                       (funcall function op (svref arg 0) (svref arg 1) place)
+                       (funcall function op arg nil place))
+                   (when (and recursive extra)
+                     (walk (compact-extra-body extra))
+                     (walk (compact-extra-else extra)))))))
+           (walk-foreign (arm)
+             (let ((place (make-code-place arm)))
+               (dotimes (i (code-length arm))
+                 (setf (code-place-position place) i)
+                 (multiple-value-bind (op args use body else) (code-values arm i)
+                   (declare (ignore use))
+                   (funcall function op (first args) (second args) place)
+                   (when recursive
+                     (walk body)
+                     (walk else)))))))
     (walk code)))
 
 (defmethod func-code ((func func))

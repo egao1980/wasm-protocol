@@ -156,6 +156,18 @@ canonical-types KEY names by id) on first sight."
                (funcall function start size)
                (setf i (max (1+ i) (+ start size)))))))
 
+(defun type-places (types)
+  "EQ table: each type definition of the vector TYPES -> (index start size), START
+and SIZE those of its rec group. The first index counts for one listed twice."
+  (let ((places (make-hash-table :test 'eq)))
+    (map-groups (lambda (start size)
+                  (loop for i from start below (+ start size)
+                        for def = (aref types i)
+                        unless (gethash def places)
+                          do (setf (gethash def places) (list i start size))))
+                types)
+    places))
+
 (defun types-identities (types)
   "A fresh vector of the identities of TYPES; NIL for a type whose group has a
 reference that names no type (nothing of that group is interned)."

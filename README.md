@@ -317,7 +317,7 @@ An engine is any class that implements these. [wasm-backend-lisp](https://github
 | `snapshot-instance` | An idle instance as a plain module holding its current state, ready for `write-wasm`. |
 | `value-constant` | A value as the constant instructions that build it (`i32.const`, `ref.func`, `struct.new` over a tree), or NIL when it has none. |
 
-`read-wasm`, `validate-module`, `instantiate` and `snapshot-instance` each open a [telemetry-protocol](https://github.com/egao1980/telemetry-protocol) span: `wasm.read`, `wasm.validate`, `wasm.instantiate`, `wasm.snapshot`. Without a telemetry backend they do nothing.
+`read-wasm`, `write-wasm`, `validate-module`, `instantiate` and `snapshot-instance` each open a [telemetry-protocol](https://github.com/egao1980/telemetry-protocol) span: `wasm.read`, `wasm.write`, `wasm.validate`, `wasm.instantiate`, `wasm.snapshot`. Without a telemetry backend they do nothing.
 
 Fuel is a budget of instructions: a call that runs out stops with `wasm-fuel-exhausted`.
 
