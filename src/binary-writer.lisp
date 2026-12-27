@@ -734,9 +734,15 @@ the custom-section fields in written order."
   "Write MODULE as a WebAssembly (3.0) binary. STREAM NIL returns a fresh octet
 vector; a binary output stream or a pathname (created or superseded) gets the
 octets and MODULE is returned. NAMES writes the name section, COMMENTS the
-cl-stack.comments section."
+cl-stack.comments section. Telemetry span wasm.write, without the time to write
+to STREAM."
   (check-type module wasm-module)
-  (let ((octets (encode-module module names comments)))
+  (let ((octets (stack-telemetry:with-span ("wasm.write" :kind :internal)
+                  (let ((octets (encode-module module names comments)))
+                    (stack-telemetry:set-span-attribute stack-telemetry:*telemetry-backend*
+                                                        stack-telemetry:*current-span*
+                                                        "wasm.octets" (length octets))
+                    octets))))
     (etypecase stream
       (null octets)
       (stream (write-sequence octets stream) module)
