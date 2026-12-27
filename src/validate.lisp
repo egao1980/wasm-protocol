@@ -240,16 +240,16 @@ and expressions in order."
            (visit (op a b insn)
              ;; An unnamed index comes as an integer from compact code: ask for the
              ;; idx object only for the opcodes with a heap type.
-             (flet ((heap () (if (integerp a) (first (instruction-args insn)) a)))
+             (flet ((heap () (if (integerp a) (first (insn-args insn)) a)))
                (case op
                  ((:block :loop :if :try_table)
-                  (walk-use-types function (instruction-block-type insn) insn))
+                  (walk-use-types function (insn-block-type insn) insn))
                  (:select (dolist (type a) (funcall function type insn)))
                  (:ref.null (when a (funcall function (heap) insn)))
                  ((:ref.test :ref.cast) (funcall function a insn))
                  ((:br_on_cast :br_on_cast_fail)
                   (funcall function b insn)
-                  (funcall function (third (instruction-args insn)) insn))
+                  (funcall function (third (insn-args insn)) insn))
                  ((:call_ref :return_call_ref
                    :struct.new :struct.new_default :struct.get :struct.get_s :struct.get_u :struct.set
                    :array.new :array.new_default :array.new_fixed :array.new_data :array.new_elem
@@ -450,13 +450,13 @@ its instructions, its type uses and its own references."
                (let ((info (op-info-of op)))
                  (case (and info (op-info-imm info))
                    ((:block :loop :if :try-table)
-                    (use (instruction-block-type insn))
+                    (use (insn-block-type insn))
                     (when (eq (op-info-imm info) :try-table)
                       (dolist (clause a)
                         (when (member (first clause) '(:catch :catch_ref))
                           (add :tag (second clause)))))
-                    (walk (instruction-body insn))
-                    (walk (instruction-else insn)))
+                    (walk (insn-body insn))
+                    (walk (insn-else insn)))
                    (:func (add :func a))
                    (:type (add :type a))
                    (:tag (add :tag a))

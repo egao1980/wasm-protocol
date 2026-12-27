@@ -129,7 +129,7 @@ implicit type; and the type-use -> index table."
                (declare (ignore first))
                (case op
                  ((:block :loop :if :try_table)
-                  (let ((bt (instruction-block-type insn)))
+                  (let ((bt (insn-block-type insn)))
                     (unless (short-block-type-p bt) (visit-use bt))))
                  ((:call_indirect :return_call_indirect) (visit-use second)))))
       (dolist (field fields)

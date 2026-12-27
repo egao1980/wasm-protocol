@@ -271,3 +271,9 @@
 
 (deftest index-space-unknown-kind
   (ok (signals (module-index-space (m "(module)") :export) 'type-error)))
+
+#+sbcl
+(deftest one-method-per-instruction-reader
+  (testing "interpreters call these per instruction: more methods slow SBCL's dispatch (#78)"
+    (dolist (reader (list #'instruction-op #'instruction-args))
+      (ok (= 1 (length (sb-mop:generic-function-methods reader)))))))
