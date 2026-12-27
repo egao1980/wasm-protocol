@@ -198,13 +198,13 @@ set local indices at entry (restored when the frame ends)."
 (defstruct (vctx (:constructor %make-vctx))
   "The validation context. SPACES: index space keyword -> vector of declaration
 nodes, imports first. IMPORTED: index space keyword -> number of imports. USES:
-type use -> its type index. REFS: declared function references. GLOBAL-LIMIT:
-number of globals visible, NIL for all. CONST: checking a constant expression.
-The rest is the state of the expression being checked; INITS: indices of the
-non-defaultable locals set so far, PARAM-COUNT: the locals that are params
-(always set)."
-  module fields spaces imported uses refs exports global-limit const field
-  locals return stack (depth 0) frames params inferring (inits '()) (param-count 0))
+type use -> its type index. TYPE-PLACES: see TYPE-PLACES. REFS: declared function
+references. EXPORT-NAMES: see EXPORT-NAMES. GLOBAL-LIMIT: number of globals
+visible, NIL for all. CONST: checking a constant expression. The rest is the
+state of the expression being checked; INITS: indices of the non-defaultable
+locals set so far, PARAM-COUNT: the locals that are params (always set)."
+  module fields spaces imported uses type-places refs exports export-names global-limit const
+  field locals return stack (depth 0) frames params inferring (inits '()) (param-count 0))
 
 (defun ctx-space (ctx kind)
   (or (gethash kind (vctx-spaces ctx)) #()))
@@ -265,16 +265,26 @@ the context. Second value: type use -> its index in that space."
                'simple-vector)
        uses))))
 
+(defun export-names (exports)
+  "Table: name -> (first . shared), the first of EXPORTS with that name and whether
+another one has it too."
+  (let ((names (make-hash-table :test 'equal)))
+    (dolist (export exports names)
+      (let ((entry (gethash (export-name export) names)))
+        (cond ((null entry) (setf (gethash (export-name export) names) (cons export nil)))
+              ((not (eq export (car entry))) (setf (cdr entry) t)))))))
+
 (defun make-context (fields module)
   "A context for FIELDS (in index order); MODULE is passed to type matching."
   (multiple-value-bind (spaces imported) (build-spaces fields)
     (multiple-value-bind (types uses) (type-space fields)
       (setf (gethash :type spaces) types)
-      (%make-vctx :module module :fields fields :spaces spaces :imported imported
-                  :uses uses
-                  :refs (declared-refs fields)
-                  :exports (coerce (remove-if-not (lambda (f) (typep f 'wasm-export)) fields)
-                                   'simple-vector)))))
+      (let ((exports (remove-if-not (lambda (f) (typep f 'wasm-export)) fields)))
+        (%make-vctx :module module :fields fields :spaces spaces :imported imported
+                    :uses uses :type-places (type-places types)
+                    :refs (declared-refs fields)
+                    :exports (coerce exports 'simple-vector)
+                    :export-names (export-names exports))))))
 
 ;;; Conditions
 

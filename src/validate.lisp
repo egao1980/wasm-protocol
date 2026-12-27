@@ -167,13 +167,10 @@
 
 (defun check-export (ctx export mode)
   (ctx-ref ctx (export-kind export) (export-index export) nil)
-  (let ((name (export-name export)))
-    (when (if (eq mode :module)
-              (loop for other across (vctx-exports ctx)
-                    until (eq other export)
-                    thereis (string= name (export-name other)))
-              (loop for other across (vctx-exports ctx)
-                    thereis (and (not (eq other export)) (string= name (export-name other)))))
+  (destructuring-bind (first . shared) (gethash (export-name export) (vctx-export-names ctx))
+    ;; In a whole module the later of two is the duplicate, else either one is.
+    (when (or (not (eq first export))
+              (and shared (not (eq mode :module))))
       (invalid ctx "duplicate export name" nil))))
 
 (defun check-heap-type (ctx type insn &optional (bound (length (ctx-types ctx))))
@@ -271,9 +268,9 @@ and expressions in order."
 (defun check-type-def (ctx def)
   "Type definition DEF: its type indices below the end of its rec group, at
 most one supertype, defined before it, not final, and matched by DEF."
-  (let* ((types (ctx-types ctx))
-         (n (position def types)))
-    (multiple-value-bind (start size) (if n (type-group-bounds types n) (values 0 (length types)))
+  (let ((types (ctx-types ctx)))
+    (destructuring-bind (&optional n (start 0) (size (length types)))
+        (gethash def (vctx-type-places ctx))
       (let ((bound (+ start size))
             (comp (type-def-type def)))
         (walk-comp-types (lambda (type) (check-heap-type ctx type nil bound)) comp)
