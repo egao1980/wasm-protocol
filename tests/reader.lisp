@@ -133,6 +133,24 @@
     (ok (equal "g" (global-name (first (module-globals mod)))))
     (ok (equal "t" (type-def-name (first (module-types mod)))))))
 
+(deftest names-of-locals-and-fields
+  (flet ((same-indices-p (a b)
+           (equalp (write-wasm (m a) :names nil) (write-wasm (m b)))))
+    (ok (same-indices-p
+         "(module (type $t (func (param i32 i64))) (func (type $t) (local $x f32) (drop (local.get $x))))"
+         "(module (type (func (param i32 i64))) (func (type 0) (local f32) (drop (local.get 2))))")
+        "params of a type use without names come before the locals")
+    (ok (same-indices-p
+         "(module (type $s (struct (field $x i32) (field $y i32))) (type $r (struct (field $y i32)))
+            (func (param $p (ref $s)) (param $q (ref $r))
+              (drop (struct.get $s $y (local.get $p))) (drop (struct.get $r $y (local.get $q))))
+            (func (param $q (ref $s)) (drop (struct.get $s $x (local.get $q)))))"
+         "(module (type (struct (field i32) (field i32))) (type (struct (field i32)))
+            (func (param (ref 0)) (param (ref 1))
+              (drop (struct.get 0 1 (local.get 0))) (drop (struct.get 1 0 (local.get 1))))
+            (func (param (ref 0)) (drop (struct.get 0 0 (local.get 0)))))")
+        "the same name in two functions and two structs")))
+
 (deftest lisp-reader-never-used
   (ok (syntax-error-of (m "(module (func #.(error `x`)))")))
   (ok (syntax-error-of (m "(module (func (i32.const #x10) drop))")))

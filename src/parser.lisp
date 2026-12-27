@@ -870,15 +870,15 @@ against that struct's field names after the types are known."
   "The fields of a struct type: (field $x ft) one named field, (field ft*) any
 number of anonymous ones. A name used twice is malformed."
   (let ((fields '())
-        (names '()))
+        (names (make-hash-table :test 'equal)))
     (loop while (head-p (cpeek c) "field")
           do (let* ((gc (enter (cnext c)))
                     (id (opt-id gc)))
                (if id
                    (progn
-                     (when (member (tok-text id) names :test #'string=)
+                     (when (gethash (tok-text id) names)
                        (syntax-error-at id "duplicate field $~A" (tok-text id)))
-                     (push (tok-text id) names)
+                     (setf (gethash (tok-text id) names) t)
                      (push (parse-field-type gc (tok-text id)) fields)
                      (expect-end gc))
                    (loop while (cpeek gc)
@@ -946,9 +946,12 @@ comptype)."
 (defun check-duplicate-locals (use locals where)
   (let ((names (remove nil (append (mapcar #'car (type-use-params use))
                                    (mapcar #'car locals)))))
-    (loop for (name . rest) on names
-          when (member name rest :test #'string=)
-            do (syntax-error-at where "duplicate local $~A" name))))
+    (when (rest names)
+      (let ((counts (make-hash-table :test 'equal)))
+        (dolist (name names) (incf (gethash name counts 0)))
+        (let ((twice (find-if (lambda (name) (< 1 (gethash name counts))) names)))
+          (when twice
+            (syntax-error-at where "duplicate local $~A" twice)))))))
 
 (defun parse-func-field (c ctx group)
   (let* ((id (opt-id c))
@@ -1320,21 +1323,30 @@ second NEW of that name stays a duplicate."
         (when old
           (push (cons new old) replaces))))))
 
+(defstruct name-space
+  "NODES in index order; NAMES: name -> index; PLACES: node -> index."
+  (nodes (make-array 8 :adjustable t :fill-pointer 0))
+  (names (make-hash-table :test 'equal))
+  (places (make-hash-table :test 'eq)))
+
 (defun index-spaces (fields)
-  "Space keyword -> (vector-of-nodes . name-table), in field order."
+  "EQ table: space keyword -> name-space, in field order. OWNER-NAMES keeps its
+tables here too."
   (let ((spaces (make-hash-table :test 'eq)))
     (flet ((add (space node)
-             (let ((entry (or (gethash space spaces)
-                              (setf (gethash space spaces)
-                                    (cons (make-array 8 :adjustable t :fill-pointer 0)
-                                          (make-hash-table :test 'equal)))))
-                   (name (node-name node)))
+             (let* ((entry (or (gethash space spaces)
+                               (setf (gethash space spaces) (make-name-space))))
+                    (names (name-space-names entry))
+                    (places (name-space-places entry))
+                    (index (fill-pointer (name-space-nodes entry)))
+                    (name (node-name node)))
                (when name
-                 (when (gethash name (cdr entry))
+                 (when (gethash name names)
                    (syntax-error-at (and *def-pos* (gethash node *def-pos*))
                                     "duplicate ~(~A~) $~A" space name))
-                 (setf (gethash name (cdr entry)) (fill-pointer (car entry))))
-               (vector-push-extend node (car entry)))))
+                 (setf (gethash name names) index))
+               (unless (gethash node places) (setf (gethash node places) index))
+               (vector-push-extend node (name-space-nodes entry)))))
       (dolist (field fields)
         (typecase field
           (type-def (add :type field))
@@ -1349,27 +1361,41 @@ second NEW of that name stays a duplicate."
           (data-segment (add :data field)))))
     spaces))
 
+(defun space-nodes (space spaces)
+  "The nodes of SPACE, or NIL when the fields have none."
+  (let ((entry (gethash space spaces)))
+    (and entry (name-space-nodes entry))))
+
+(defun owner-names (owner spaces)
+  "Table: name -> index of the locals of a func or the fields of a struct type,
+made once per OWNER in SPACES. A func's type use must be filled in by then: its
+params shift the locals."
+  (or (gethash owner spaces)
+      (let ((names (make-hash-table :test 'equal)))
+        (loop for name in (if (typep owner 'func)
+                              (mapcar #'car (append (type-use-params (func-type-use owner))
+                                                    (func-locals owner)))
+                              (mapcar #'field-type-name (struct-type-fields owner)))
+              for index from 0
+              when (and name (not (gethash name names)))
+                do (setf (gethash name names) index))
+        (setf (gethash owner spaces) names))))
+
 (defun lookup-ref (ref spaces)
   (let ((entry (gethash (ref-space ref) spaces)))
     (cond ((ref-target ref)
-           (and entry (position (ref-target ref) (car entry))))
+           (and entry (gethash (ref-target ref) (name-space-places entry))))
           ((eq (ref-space ref) :label) nil)
           ((eq (ref-space ref) :local)
-           (let ((func (ref-func ref)))
-             (and func
-                  (position (ref-name ref)
-                            (append (mapcar #'car (type-use-params (func-type-use func)))
-                                    (mapcar #'car (func-locals func)))
-                            :test #'equal))))
+           (and (ref-func ref) (gethash (ref-name ref) (owner-names (ref-func ref) spaces))))
           ((eq (ref-space ref) :field)
-           (let* ((types (car (gethash :type spaces)))
+           (let* ((types (space-nodes :type spaces))
                   (n (idx-value (ref-owner ref)))
                   (def (and types (integerp n) (< -1 n (length types)) (aref types n)))
                   (comp (and def (type-def-type def))))
              (and (typep comp 'struct-type)
-                  (position (ref-name ref) (struct-type-fields comp)
-                            :key #'field-type-name :test #'equal))))
-          (t (and entry (gethash (ref-name ref) (cdr entry)))))))
+                  (gethash (ref-name ref) (owner-names comp spaces)))))
+          (t (and entry (gethash (ref-name ref) (name-space-names entry)))))))
 
 (defun index-name (space index spaces func)
   "The name the entry at INDEX of SPACE was defined with, or NIL."
@@ -1378,9 +1404,8 @@ second NEW of that name stays a duplicate."
     (:local (and func
                  (car (nth index (append (type-use-params (func-type-use func))
                                          (func-locals func))))))
-    (t (let ((entry (gethash space spaces)))
-         (and entry (< index (length (car entry)))
-              (node-name (aref (car entry) index)))))))
+    (t (let ((nodes (space-nodes space spaces)))
+         (and (< index (length nodes)) (node-name (aref nodes index)))))))
 
 (defun resolve-ref (ref spaces)
   (let ((idx (ref-idx ref)))
@@ -1421,7 +1446,7 @@ names they were written with ignored)."
 (defun fill-type-use (entry spaces)
   (let* ((use (tu-entry-use entry))
          (index (idx-value (type-use-index use)))
-         (types (car (gethash :type spaces)))
+         (types (space-nodes :type spaces))
          (def (and types (< index (length types)) (aref types index))))
     (cond ((and def (not (typep (type-def-type def) 'func-type)))
            ;; a struct or array type: the validator refuses the use
@@ -1445,7 +1470,7 @@ names they were written with ignored)."
 (defun check-wide-offsets (wide spaces)
   "Signal for an entry of WIDE whose memory is an i32 memory: its offset is not
 an i32 constant. An unknown memory is left to the validator."
-  (let ((memories (car (gethash :memory spaces))))
+  (let ((memories (space-nodes :memory spaces)))
     (loop for (memarg . tok) in wide
           for k = (idx-value (memarg-memory memarg))
           for memory = (and memories (integerp k) (< k (length memories)) (aref memories k))

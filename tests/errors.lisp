@@ -37,6 +37,15 @@
                       (eq space (wat-unknown-identifier-space c)))
                  text))))
 
+(deftest duplicate-locals
+  (loop for (text name) in
+        '(("(func (param $a i32) (local $b i32) (local $b i32) (local $a i32))" "$a")
+          ("(func (local $a i32) (local i32) (local $b i32) (local i32) (local $b i32))" "$b"))
+        do (let ((c (syntax-error-of (read-wat (format nil "(module~%  ~A)" text)))))
+             (ok (and c (search (format nil "duplicate local ~A" name) (princ-to-string c)))
+                 "names the first one that comes again")
+             (ok (eql 2 (and c (wat-syntax-error-line c)))))))
+
 (deftest malformed-structure
   (loop for text in
         '("(module (func)" "(module (func)))" "(module (func $f) (func $f))"
